@@ -4,7 +4,7 @@ add_library(kerlico-ss2022 STATIC
 )
 target_link_libraries(kerlico-ss2022
   PUBLIC kerlico-blake3
-  PRIVATE kerlico-crypto pthread PUBLIC kerlico-core kerlico-outbound)
+  PRIVATE kerlico-crypto pthread PUBLIC kerlico-outbound)
 target_include_directories(kerlico-ss2022
   PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include
   PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -14,5 +14,5 @@ target_link_libraries(ss2022_tests PRIVATE kerlico-ss2022 kerlico-crypto)
 add_test(NAME ss2022 COMMAND ss2022_tests)
 
 add_executable(ss2022_inbound_tests tests/inbound.cpp)
-target_link_libraries(ss2022_inbound_tests PRIVATE kerlico-ss2022 kerlico-crypto kerlico-core kerlico-outbound)
+target_link_libraries(ss2022_inbound_tests PRIVATE kerlico-ss2022 kerlico-crypto kerlico-outbound)
 add_test(NAME ss2022_inbound COMMAND ss2022_inbound_tests)
