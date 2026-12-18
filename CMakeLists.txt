@@ -1,0 +1,12 @@
+add_library(kerlico-ss2022 STATIC
+  ss2022.cpp
+)
+target_link_libraries(kerlico-ss2022
+  PUBLIC kerlico-blake3
+  PRIVATE kerlico-crypto pthread)
+target_include_directories(kerlico-ss2022
+  PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include)
+
+add_executable(ss2022_tests tests/ss2022.cpp)
+target_link_libraries(ss2022_tests PRIVATE kerlico-ss2022 kerlico-crypto)
+add_test(NAME ss2022 COMMAND ss2022_tests)
