@@ -1,5 +1,7 @@
 #include "inbound.hpp"
 
+#include <openssl/base64.h>
+
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
@@ -59,6 +61,25 @@ bool parse_hex(const std::string& hex, std::vector<uint8_t>& out) {
     return true;
 }
 
+bool parse_key_material(const std::string& text, size_t expected_len, std::vector<uint8_t>& out) {
+    if (parse_hex(text, out) && out.size() == expected_len) {
+        return true;
+    }
+    size_t max_len = 0;
+    if (EVP_DecodedLength(&max_len, text.size()) == 1 && max_len >= expected_len) {
+        std::vector<uint8_t> decoded(max_len);
+        size_t actual_len = 0;
+        if (EVP_DecodeBase64(decoded.data(), &actual_len, decoded.size(),
+                             reinterpret_cast<const uint8_t*>(text.data()), text.size()) == 1 &&
+            actual_len == expected_len) {
+            decoded.resize(actual_len);
+            out = std::move(decoded);
+            return true;
+        }
+    }
+    return false;
+}
+
 // 2022 chunk cap (MAX_PACKET_SIZE in the official code).
 constexpr size_t MAX_CHUNK = 0x3FFF;
 
@@ -99,11 +120,32 @@ bool Ss2022Inbound::listen(const std::string& address, uint16_t port) {
     return true;
 }
 
-void Ss2022Inbound::add_user(const Ss2022Account& account) {
+bool Ss2022Inbound::add_user(const Ss2022Account& account) {
     std::vector<uint8_t> key;
-    if (!parse_hex(account.key_hex, key) || key.size() != cipher_kind_.key_size) return;
+    if (cipher_kind_.key_size == 0 ||
+        !parse_key_material(account.key_hex, cipher_kind_.key_size, key)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(accounts_mutex_);
+    for (auto it = accounts_.begin(); it != accounts_.end();) {
+        it = (it->second == account.email) ? accounts_.erase(it) : std::next(it);
+    }
     accounts_[key] = account.email;
+    return true;
+}
+
+bool Ss2022Inbound::remove_user(const std::string& email) {
+    std::lock_guard<std::mutex> lock(accounts_mutex_);
+    bool removed = false;
+    for (auto it = accounts_.begin(); it != accounts_.end();) {
+        if (it->second == email) {
+            it = accounts_.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    return removed;
 }
 
 void Ss2022Inbound::serve() {

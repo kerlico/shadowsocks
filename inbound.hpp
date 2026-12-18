@@ -31,7 +31,8 @@ public:
     ~Ss2022Inbound();
 
     bool listen(const std::string& address, uint16_t port);
-    void add_user(const Ss2022Account& account);
+    bool add_user(const Ss2022Account& account);
+    bool remove_user(const std::string& email);
 
 private:
     void serve();
