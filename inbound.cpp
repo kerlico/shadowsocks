@@ -1,4 +1,5 @@
 #include "inbound.hpp"
+#include "../../core/socket_tune.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -56,14 +57,14 @@ int send_flags() {
 }
 
 void set_socket_nosigpipe(int fd, bool tcp) {
+    if (tcp) {
+        kerlico::tune_tcp_socket(fd);
+        return;
+    }
 #ifdef SO_NOSIGPIPE
     int one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    if (tcp) {
-        int nodelay = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    }
 }
 
 void set_socket_timeouts(int fd, int timeout_ms) {
