@@ -14,10 +14,12 @@
 
 #include <arpa/inet.h>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <thread>
 #include <unistd.h>
 
@@ -364,6 +366,55 @@ void test_eih_multiuser(const std::string& method, const std::string& server_b64
 
     assert(stats.get("user>>>alice@eih>>>traffic>>>uplink") >= std::strlen("alice-eih-tcp"));
     assert(stats.get("user>>>bob@eih>>>traffic>>>uplink") >= std::strlen("bob-eih-udp"));
+
+    // Multi-user UDP session isolation (shadowsocks-rust#1516): Alice and Bob use
+    // the EXACT SAME client_session_id and packet_id=1 on the same UDP inbound;
+    // both MUST be accepted independently with isolated replay windows.
+    {
+        auto parsed_m = ss2022::parse_method(method);
+        assert(parsed_m.has_value());
+        std::vector<uint8_t> skey, akey, bkey;
+        assert(ss2022::parse_key_material(server_b64, parsed_m->key_size, skey));
+        assert(ss2022::parse_key_material(alice_b64, parsed_m->key_size, akey));
+        assert(ss2022::parse_key_material(bob_b64, parsed_m->key_size, bkey));
+
+        auto send_and_recv = [&](const std::vector<uint8_t>& ukey, uint64_t shared_sid,
+                                 uint64_t pkt_id, const std::string& msg) {
+            int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(fd >= 0);
+            struct timeval tv{3, 0};
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons(udp_port);
+
+            uint64_t ts = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+            std::vector<uint8_t> wire;
+            assert(ss2022::seal_udp_client_packet(
+                *parsed_m, ukey, {skey}, shared_sid, pkt_id, ts, "127.0.0.1", udp_echo,
+                reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), wire));
+            assert(::sendto(fd, wire.data(), wire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+                   static_cast<ssize_t>(wire.size()));
+            uint8_t rbuf[2048];
+            ssize_t rn = ::recv(fd, rbuf, sizeof(rbuf), 0);
+            ::close(fd);
+            assert(rn > 0);
+            auto opened = ss2022::open_udp_server_packet(*parsed_m, ukey, rbuf,
+                                                         static_cast<size_t>(rn));
+            assert(opened.has_value());
+            assert(opened->client_session_id == shared_sid);
+            assert(std::string(opened->payload.begin(), opened->payload.end()) == msg);
+        };
+
+        const uint64_t colliding_sid = 0x1122334455667788ULL;
+        send_and_recv(akey, colliding_sid, 1, "alice-isolated-udp");
+        send_and_recv(bkey, colliding_sid, 1, "bob-isolated-udp");
+    }
 }
 
 }  // namespace

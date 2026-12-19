@@ -70,9 +70,9 @@ private:
     std::map<std::array<uint8_t, 16>, std::pair<std::vector<uint8_t>, std::string>> by_hash_;
     std::shared_ptr<const AccountSnapshot> account_snapshot_;
 
-    // Salt replay filter: recently seen salts are rejected.
+    // Salt replay filter: 2-generation sliding time-window (>= 60s retention).
     std::mutex replay_mutex_;
-    std::set<std::vector<uint8_t>> seen_salts_;
+    ss2022::SaltReplayFilter salt_filter_;
 
     int listen_fd_{-1};
     std::thread accept_thread_;

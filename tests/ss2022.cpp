@@ -135,8 +135,9 @@ int main() {
         assert(request->initial_data == std::vector<uint8_t>({'x', 'y'}));
     }
     {
+        // Non-zero padding with empty initial_data is valid per SIP022 §3.1.2.
         std::vector<uint8_t> chunk = {0x03, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
-                                      0x00, 0x50, 0x00, 0x00};
+                                      0x00, 0x50, 0x00, 0x02, 0x00, 0x00};
         auto request = parse_request(chunk);
         assert(request.has_value());
         assert(request->host == "example");
@@ -144,21 +145,84 @@ int main() {
         assert(request->initial_data.empty());
     }
     {
+        // Zero padding with non-empty initial_data is valid.
         std::vector<uint8_t> chunk = {
             0x04, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-            0x1f, 0x90, 0x00, 0x00};
+            0x1f, 0x90, 0x00, 0x00, 'h', 'i'};
         auto request = parse_request(chunk);
         assert(request.has_value());
         assert(request->host == "2001:db8:0:0:0:0:0:1");
         assert(request->port == 8080);
+        assert(request->initial_data == std::vector<uint8_t>({'h', 'i'}));
     }
     {
+        // SIP022 §3.1.2 / shadowsocks-rust#2184: padding_size == 0 with empty
+        // initial payload MUST be rejected.
+        std::vector<uint8_t> empty_no_pad = {0x03, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+                                             0x00, 0x50, 0x00, 0x00};
+        assert(!parse_request(empty_no_pad).has_value());
+        std::vector<uint8_t> v4_empty_no_pad = {0x01, 10, 0, 0, 1, 0x00, 0x50, 0x00, 0x00};
+        assert(!parse_request(v4_empty_no_pad).has_value());
+        // Embedded NUL in ATYP=0x03 domain MUST be rejected.
+        std::vector<uint8_t> nul_domain = {0x03, 5, 'a', '\0', 'b', 'c', 'd',
+                                           0x00, 0x50, 0x00, 0x01, 0x00};
+        assert(!parse_request(nul_domain).has_value());
+
         std::vector<uint8_t> big_padding = {0x01, 10, 0, 0, 1, 0x00, 0x50, 0x03, 0xc5, 0, 0};
         assert(!parse_request(big_padding).has_value());
-        std::vector<uint8_t> zero_port = {0x01, 10, 0, 0, 1, 0x00, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> zero_port = {0x01, 10, 0, 0, 1, 0x00, 0x00, 0x00, 0x02, 0, 0};
         assert(!parse_request(zero_port).has_value());
         std::vector<uint8_t> truncated = {0x01, 10, 0};
         assert(!parse_request(truncated).has_value());
+    }
+
+    // 2-generation sliding time-window SaltReplayFilter: rotating generation
+    // preserves previous generation salts (no mass wipe of recent salts).
+    {
+        SaltReplayFilter filter(/*max_per_gen=*/3, std::chrono::seconds(60));
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> s1 = {1}, s2 = {2}, s3 = {3}, s4 = {4}, s5 = {5}, s6 = {6}, s7 = {7};
+        assert(filter.check_and_insert(s1, t0));
+        assert(!filter.check_and_insert(s1, t0));  // immediate replay rejected
+        assert(filter.check_and_insert(s2, t0));
+        assert(filter.check_and_insert(s3, t0));
+        // 4th insert rotates gen 1 -> prev; s1..s3 MUST still be rejected!
+        assert(filter.check_and_insert(s4, t0));
+        assert(!filter.check_and_insert(s1, t0));
+        assert(!filter.check_and_insert(s2, t0));
+        assert(!filter.check_and_insert(s3, t0));
+        assert(!filter.check_and_insert(s4, t0));
+        // Time-based rotation at +61s moves gen 2 -> prev; s4 MUST still be rejected!
+        auto t1 = t0 + std::chrono::seconds(61);
+        assert(filter.check_and_insert(s5, t1));
+        assert(!filter.check_and_insert(s4, t1));
+        assert(filter.check_and_insert(s6, t1));
+        assert(filter.check_and_insert(s7, t1));
+        // After +122s from last rotate, both generations are expired.
+        auto t2 = t1 + std::chrono::seconds(122);
+        assert(filter.check_and_insert(s4, t2));
+    }
+
+    // DualSessionReplay: tracks last 2 server_session_ids so alternating packets
+    // across session rotation cannot reset replay windows.
+    {
+        DualSessionReplay replay;
+        const uint64_t sess_a = 0xAAAAULL;
+        const uint64_t sess_b = 0xBBBBULL;
+        const uint64_t sess_c = 0xCCCCULL;
+        assert(replay.accept(sess_a, 10));
+        assert(replay.accept(sess_b, 20));
+        // Interleaved packets on both A and B reject duplicates!
+        assert(!replay.accept(sess_a, 10));
+        assert(!replay.accept(sess_b, 20));
+        assert(replay.accept(sess_a, 11));
+        assert(replay.accept(sess_b, 21));
+        assert(!replay.accept(sess_a, 11));
+        assert(!replay.accept(sess_b, 21));
+        // Introducing a 3rd session C retains B (most recently installed) and evicts A.
+        assert(replay.accept(sess_c, 1));
+        assert(!replay.accept(sess_b, 20));
+        assert(!replay.accept(sess_c, 1));
     }
 
     // SIP022 UDP wire-format roundtrips (AES-128-GCM + EIH, AES-256-GCM, ChaCha20-Poly1305).

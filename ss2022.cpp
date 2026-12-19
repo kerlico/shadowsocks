@@ -463,6 +463,7 @@ bool decode_socks_address(const uint8_t* data, size_t length, size_t& at,
             if (length < at + 2) return false;
             uint8_t name_length = data[at + 1];
             if (name_length == 0 || length < at + 2 + name_length + 2) return false;
+            if (std::memchr(data + at + 2, '\0', name_length) != nullptr) return false;
             host.assign(reinterpret_cast<const char*>(data) + at + 2, name_length);
             at += 2 + name_length;
             break;
@@ -689,6 +690,10 @@ std::optional<Request> parse_request(const uint8_t* data, size_t length) {
     if (padding_size > MAX_PADDING_SIZE) return std::nullopt;
     if (length < at + padding_size) return std::nullopt;
     at += padding_size;
+
+    // SIP022 §3.1.2 / shadowsocks-rust#2184: padding must be non-zero when
+    // the initial payload is empty.
+    if (padding_size == 0 && at == length) return std::nullopt;
 
     request.initial_data.assign(data + at, data + length);
     return request;

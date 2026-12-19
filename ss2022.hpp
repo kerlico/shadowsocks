@@ -25,12 +25,14 @@
 ///   Timestamp window: 30 seconds either way (SERVER_STREAM_TIMESTAMP_MAX_DIFF).
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -267,5 +269,96 @@ bool seal_udp_server_packet_fast(const Method& method, const std::vector<uint8_t
 std::optional<UdpServerPacketView> open_udp_server_packet_view(
     const Method& method, const std::vector<uint8_t>& user_key, const XChaChaCipher* xchacha,
     const uint8_t* data, size_t length, std::vector<uint8_t>& scratch);
+
+// ------------------------ Replay Protection Primitives ----------------------
+
+// 2-generation sliding time-window salt filter: retains salts for at least one
+// full rotation window (>= 60s) and never mass-wipes recently seen salts.
+class SaltReplayFilter {
+public:
+    explicit SaltReplayFilter(
+        size_t max_per_gen = 65536,
+        std::chrono::seconds rotate_interval = std::chrono::seconds(60))
+        : max_per_gen_(max_per_gen > 0 ? max_per_gen : 1),
+          rotate_interval_(rotate_interval),
+          last_rotate_(std::chrono::steady_clock::now()) {}
+
+    bool check_and_insert(
+        const std::vector<uint8_t>& salt,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+        if (now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_ * 2) {
+            curr_.clear();
+            prev_.clear();
+            last_rotate_ = now;
+        } else if ((now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_) ||
+                   curr_.size() >= max_per_gen_) {
+            prev_ = std::move(curr_);
+            curr_.clear();
+            last_rotate_ = now;
+        }
+        if (curr_.find(salt) != curr_.end() || prev_.find(salt) != prev_.end()) {
+            return false;
+        }
+        curr_.insert(salt);
+        return true;
+    }
+
+private:
+    size_t max_per_gen_;
+    std::chrono::seconds rotate_interval_;
+    std::chrono::steady_clock::time_point last_rotate_;
+    std::set<std::vector<uint8_t>> curr_;
+    std::set<std::vector<uint8_t>> prev_;
+};
+
+// 64-packet sliding bitmap replay window for SIP022 UDP sessions.
+struct ReplayWindow {
+    uint64_t max_id{0};
+    uint64_t bitmap{0};
+    bool initialized{false};
+
+    bool accept(uint64_t pkt_id) {
+        if (!initialized) {
+            initialized = true;
+            max_id = pkt_id;
+            bitmap = 1ULL;
+            return true;
+        }
+        if (pkt_id > max_id) {
+            uint64_t shift = pkt_id - max_id;
+            bitmap = (shift >= 64) ? 1ULL : ((bitmap << shift) | 1ULL);
+            max_id = pkt_id;
+            return true;
+        }
+        uint64_t diff = max_id - pkt_id;
+        if (diff >= 64) return false;
+        uint64_t mask = 1ULL << diff;
+        if ((bitmap & mask) != 0) return false;
+        bitmap |= mask;
+        return true;
+    }
+};
+
+// Tracks the last 2 (server_session_id, ReplayWindow) slots so interleaved or
+// reordered packets across server session rotations cannot bypass replay checks.
+struct DualSessionReplay {
+    struct Slot {
+        bool active{false};
+        uint64_t session_id{0};
+        ReplayWindow replay;
+    };
+    Slot slots[2]{};
+
+    bool accept(uint64_t session_id, uint64_t packet_id) {
+        for (auto& s : slots) {
+            if (s.active && s.session_id == session_id) {
+                return s.replay.accept(packet_id);
+            }
+        }
+        slots[1] = slots[0];
+        slots[0] = Slot{true, session_id, ReplayWindow{}};
+        return slots[0].replay.accept(packet_id);
+    }
+};
 
 }  // namespace kerlico::ss2022
