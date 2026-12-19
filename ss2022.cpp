@@ -4,9 +4,14 @@
 #include <openssl/aead.h>
 #include <openssl/aes.h>
 #include <openssl/base64.h>
+#include <openssl/digest.h>
+#include <openssl/hkdf.h>
+#include <openssl/md5.h>
 #include <openssl/mem.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -298,22 +303,74 @@ std::optional<UdpServerPacketView> parse_udp_server_body_view(uint64_t server_se
 }  // namespace
 
 std::optional<Method> parse_method(const std::string& name) {
-    if (name == "2022-blake3-aes-128-gcm") {
-        return Method{"2022-blake3-aes-128-gcm", 16, 16, CipherKind::Aes128Gcm, true};
+    std::string lower;
+    lower.reserve(name.size());
+    for (unsigned char c : name) lower.push_back(static_cast<char>(std::tolower(c)));
+
+    if (lower == "2022-blake3-aes-128-gcm") {
+        return Method{"2022-blake3-aes-128-gcm", 16, 16, CipherKind::Aes128Gcm, true,
+                      Edition::Ss2022};
     }
-    if (name == "2022-blake3-aes-256-gcm") {
-        return Method{"2022-blake3-aes-256-gcm", 32, 32, CipherKind::Aes256Gcm, true};
+    if (lower == "2022-blake3-aes-256-gcm") {
+        return Method{"2022-blake3-aes-256-gcm", 32, 32, CipherKind::Aes256Gcm, true,
+                      Edition::Ss2022};
     }
-    if (name == "2022-blake3-chacha20-poly1305") {
-        return Method{"2022-blake3-chacha20-poly1305", 32, 32, CipherKind::ChaCha20Poly1305,
-                      false};
+    if (lower == "2022-blake3-chacha20-poly1305") {
+        return Method{"2022-blake3-chacha20-poly1305", 32, 32, CipherKind::ChaCha20Poly1305, false,
+                      Edition::Ss2022};
+    }
+    if (lower == "aes-128-gcm") {
+        return Method{"aes-128-gcm", 16, 16, CipherKind::Aes128Gcm, false, Edition::ClassicAead};
+    }
+    if (lower == "aes-256-gcm") {
+        return Method{"aes-256-gcm", 32, 32, CipherKind::Aes256Gcm, false, Edition::ClassicAead};
+    }
+    if (lower == "chacha20-ietf-poly1305" || lower == "chacha20-poly1305") {
+        return Method{"chacha20-ietf-poly1305", 32, 32, CipherKind::ChaCha20Poly1305, false,
+                      Edition::ClassicAead};
     }
     return std::nullopt;
+}
+
+bool evp_bytes_to_key(const std::string& password, size_t key_size, std::vector<uint8_t>& out) {
+    out.clear();
+    if (key_size == 0 || password.empty()) return false;
+    out.reserve(key_size);
+    uint8_t prev[MD5_DIGEST_LENGTH];
+    bool has_prev = false;
+    while (out.size() < key_size) {
+        MD5_CTX ctx;
+        MD5_Init(&ctx);
+        if (has_prev) MD5_Update(&ctx, prev, MD5_DIGEST_LENGTH);
+        MD5_Update(&ctx, password.data(), password.size());
+        MD5_Final(prev, &ctx);
+        has_prev = true;
+        size_t take = std::min<size_t>(MD5_DIGEST_LENGTH, key_size - out.size());
+        out.insert(out.end(), prev, prev + take);
+    }
+    OPENSSL_cleanse(prev, sizeof(prev));
+    return true;
+}
+
+bool derive_classic_subkey(const uint8_t* key, size_t key_size, const uint8_t* salt,
+                           size_t salt_size, uint8_t* out) {
+    static constexpr uint8_t kInfo[] = "ss-subkey";
+    return HKDF(out, key_size, EVP_sha1(), key, key_size, salt, salt_size, kInfo,
+                sizeof(kInfo) - 1) == 1;
 }
 
 void derive_subkey(const uint8_t* key, size_t key_size, const uint8_t* salt,
                    size_t salt_size, uint8_t* out) {
     derive_from_template(session_subkey_template(), key, key_size, salt, salt_size, out);
+}
+
+bool derive_session_subkey(const Method& method, const uint8_t* key, size_t key_size,
+                           const uint8_t* salt, size_t salt_size, uint8_t* out) {
+    if (method.is_classic()) {
+        return derive_classic_subkey(key, key_size, salt, salt_size, out);
+    }
+    derive_subkey(key, key_size, salt, salt_size, out);
+    return true;
 }
 
 void derive_identity_subkey(const uint8_t* key, size_t key_size, const uint8_t* salt,
@@ -380,6 +437,10 @@ bool parse_password_keys(const Method& method, const std::string& password,
     user_key.clear();
     identity_keys.clear();
     if (method.key_size == 0 || password.empty()) return false;
+
+    if (method.is_classic()) {
+        return evp_bytes_to_key(password, method.key_size, user_key);
+    }
 
     if (!method.supports_eih || password.find(':') == std::string::npos) {
         return parse_key_material(password, method.key_size, user_key);
@@ -1123,6 +1184,69 @@ std::optional<UdpServerPacket> open_udp_server_packet(const Method& method,
         return std::nullopt;
     }
     return parse_udp_server_body(server_session_id, packet_id, scratch.data(), body_len);
+}
+
+bool seal_classic_udp_packet(const Method& method, const std::vector<uint8_t>& key,
+                             std::string_view host, uint16_t port, const uint8_t* payload,
+                             size_t payload_len, std::vector<uint8_t>& out) {
+    if (!method.is_classic() || key.size() != method.key_size || port == 0) return false;
+    uint8_t addr_buf[MAX_ENCODED_SOCKS_ADDR_LEN];
+    const size_t addr_len = encode_socks_address_to(host, port, addr_buf);
+    if (addr_len == 0) return false;
+
+    const size_t salt_size = method.salt_size;
+    const size_t plain_len = addr_len + payload_len;
+    if (salt_size + plain_len + 16 > 65'535) return false;
+
+    out.resize(salt_size + plain_len + 16);
+    if (::getentropy(out.data(), salt_size) != 0) return false;
+
+    uint8_t subkey[32];
+    if (!derive_classic_subkey(key.data(), key.size(), out.data(), salt_size, subkey)) {
+        return false;
+    }
+
+    uint8_t* plain_dst = out.data() + salt_size;
+    std::memcpy(plain_dst, addr_buf, addr_len);
+    if (payload_len > 0 && payload != nullptr) {
+        std::memcpy(plain_dst + addr_len, payload, payload_len);
+    }
+
+    AeadCipher aead(method.kind, subkey, method.key_size);
+    OPENSSL_cleanse(subkey, sizeof(subkey));
+    return aead.seal_to(0, plain_dst, plain_len, nullptr, 0, plain_dst);
+}
+
+std::optional<ClassicUdpPacketView> open_classic_udp_packet_view(
+    const Method& method, const std::vector<uint8_t>& key, const uint8_t* data, size_t length,
+    std::vector<uint8_t>& scratch) {
+    if (!method.is_classic() || key.size() != method.key_size || data == nullptr) {
+        return std::nullopt;
+    }
+    const size_t salt_size = method.salt_size;
+    if (length < salt_size + 16 + 7) return std::nullopt;
+
+    uint8_t subkey[32];
+    if (!derive_classic_subkey(key.data(), key.size(), data, salt_size, subkey)) {
+        return std::nullopt;
+    }
+    const size_t cipher_len = length - salt_size;
+    const size_t plain_len = cipher_len - 16;
+    if (scratch.size() < plain_len) scratch.resize(plain_len);
+
+    AeadCipher aead(method.kind, subkey, method.key_size);
+    OPENSSL_cleanse(subkey, sizeof(subkey));
+    if (!aead.open_to(0, data + salt_size, cipher_len, nullptr, 0, scratch.data())) {
+        return std::nullopt;
+    }
+
+    size_t at = 0;
+    std::string host;
+    uint16_t port = 0;
+    if (!decode_socks_address(scratch.data(), plain_len, at, host, port)) {
+        return std::nullopt;
+    }
+    return ClassicUdpPacketView{std::move(host), port, scratch.data() + at, plain_len - at};
 }
 
 }  // namespace kerlico::ss2022

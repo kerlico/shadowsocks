@@ -15,18 +15,77 @@
 using namespace kerlico::ss2022;
 
 int main() {
-    // All three official SIP022 ciphers parse; legacy ciphers are rejected.
+    // All three SIP022 ciphers and three classic SIP004 AEAD ciphers parse; legacy stream ciphers are rejected.
     auto m128 = parse_method("2022-blake3-aes-128-gcm");
     auto m256 = parse_method("2022-blake3-aes-256-gcm");
     auto mchacha = parse_method("2022-blake3-chacha20-poly1305");
     assert(m128.has_value() && m128->key_size == 16 && m128->salt_size == 16 &&
-           m128->kind == CipherKind::Aes128Gcm && m128->supports_eih);
+           m128->kind == CipherKind::Aes128Gcm && m128->supports_eih && !m128->is_classic());
     assert(m256.has_value() && m256->key_size == 32 && m256->salt_size == 32 &&
-           m256->kind == CipherKind::Aes256Gcm && m256->supports_eih);
+           m256->kind == CipherKind::Aes256Gcm && m256->supports_eih && !m256->is_classic());
     assert(mchacha.has_value() && mchacha->key_size == 32 && mchacha->salt_size == 32 &&
-           mchacha->kind == CipherKind::ChaCha20Poly1305 && !mchacha->supports_eih);
-    assert(!parse_method("aes-256-gcm").has_value());
-    assert(!parse_method("chacha20-ietf-poly1305").has_value());
+           mchacha->kind == CipherKind::ChaCha20Poly1305 && !mchacha->supports_eih &&
+           !mchacha->is_classic());
+
+    auto c128 = parse_method("aes-128-gcm");
+    auto c256 = parse_method("aes-256-gcm");
+    auto ccha = parse_method("chacha20-ietf-poly1305");
+    auto ccha_alias = parse_method("CHACHA20-POLY1305");
+    assert(c128.has_value() && c128->is_classic() && c128->key_size == 16 && c128->salt_size == 16 &&
+           c128->kind == CipherKind::Aes128Gcm && !c128->supports_eih);
+    assert(c256.has_value() && c256->is_classic() && c256->key_size == 32 && c256->salt_size == 32 &&
+           c256->kind == CipherKind::Aes256Gcm && !c256->supports_eih);
+    assert(ccha.has_value() && ccha->is_classic() && ccha->key_size == 32 && ccha->salt_size == 32 &&
+           ccha->kind == CipherKind::ChaCha20Poly1305 && !ccha->supports_eih);
+    assert(ccha_alias.has_value() && ccha_alias->is_classic() &&
+           ccha_alias->kind == CipherKind::ChaCha20Poly1305);
+    assert(!parse_method("aes-256-cfb").has_value());
+    assert(!parse_method("rc4-md5").has_value());
+    assert(!parse_method("none").has_value());
+
+    // Classic SS EVP_BytesToKey (MD5) & HKDF-SHA1 ("ss-subkey") + classic UDP roundtrip.
+    {
+        // MD5("foobar") = 3858f62230ac3c915f300c664312c63f
+        // MD5(D1 || "foobar") = 568378529614d22ddb49237d2f60bfdf
+        std::vector<uint8_t> k16, k32;
+        assert(evp_bytes_to_key("foobar", 16, k16) && k16.size() == 16);
+        assert(evp_bytes_to_key("foobar", 32, k32) && k32.size() == 32);
+        const uint8_t expect32[32] = {
+            0x38, 0x58, 0xf6, 0x22, 0x30, 0xac, 0x3c, 0x91, 0x5f, 0x30, 0x0c, 0x66, 0x43, 0x12,
+            0xc6, 0x3f, 0x56, 0x83, 0x78, 0x52, 0x96, 0x14, 0xd2, 0x2d, 0xdb, 0x49, 0x23, 0x7d,
+            0x2f, 0x60, 0xbf, 0xdf};
+        assert(std::memcmp(k16.data(), expect32, 16) == 0);
+        assert(std::memcmp(k32.data(), expect32, 32) == 0);
+
+        uint8_t csub1[32]{}, csub2[32]{};
+        const uint8_t csalt[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        assert(derive_classic_subkey(k16.data(), 16, csalt, 16, csub1));
+        assert(derive_classic_subkey(k16.data(), 16, csalt, 16, csub2));
+        assert(std::memcmp(csub1, csub2, 16) == 0);
+        assert(std::memcmp(csub1, k16.data(), 16) != 0);
+
+        for (const Method& cm : {*c128, *c256, *ccha}) {
+            std::vector<uint8_t> mkey;
+            std::vector<std::vector<uint8_t>> unused_id;
+            assert(parse_password_keys(cm, "classic-test-pw!", mkey, unused_id));
+            assert(mkey.size() == cm.key_size && unused_id.empty());
+
+            const uint8_t msg[] = "classic-ss-udp-ok";
+            std::vector<uint8_t> wire, scratch;
+            assert(seal_classic_udp_packet(cm, mkey, "example.com", 5353, msg, sizeof(msg) - 1,
+                                           wire));
+            auto opened = open_classic_udp_packet_view(cm, mkey, wire.data(), wire.size(), scratch);
+            assert(opened.has_value());
+            assert(opened->host == "example.com" && opened->port == 5353);
+            assert(opened->payload_len == sizeof(msg) - 1);
+            assert(std::memcmp(opened->payload, msg, opened->payload_len) == 0);
+
+            // Tampered byte must fail AEAD open.
+            wire.back() ^= 0x01;
+            assert(!open_classic_udp_packet_view(cm, mkey, wire.data(), wire.size(), scratch)
+                        .has_value());
+        }
+    }
 
     // Subkey derivation is deterministic, salt- and key-sensitive.
     uint8_t key[32];

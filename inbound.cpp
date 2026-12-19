@@ -137,6 +137,30 @@ std::vector<std::string> resolve_endpoint_ips(const std::string& raw_address,
     return fallback.lookup(host);
 }
 
+uint64_t hash_sockaddr(const sockaddr_storage& ss) noexcept {
+    // FNV-1a 64-bit hash of peer IP + port for stateless classic SS UDP sessions.
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ull;
+        }
+    };
+    uint16_t fam = static_cast<uint16_t>(ss.ss_family);
+    mix(&fam, sizeof(fam));
+    if (ss.ss_family == AF_INET) {
+        const auto* s4 = reinterpret_cast<const sockaddr_in*>(&ss);
+        mix(&s4->sin_addr, sizeof(s4->sin_addr));
+        mix(&s4->sin_port, sizeof(s4->sin_port));
+    } else if (ss.ss_family == AF_INET6) {
+        const auto* s6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+        mix(&s6->sin6_addr, sizeof(s6->sin6_addr));
+        mix(&s6->sin6_port, sizeof(s6->sin6_port));
+    }
+    return h;
+}
+
 int connect_tcp_timeout(const std::string& ip, uint16_t port, int timeout_ms) {
     sockaddr_storage ss{};
     socklen_t ss_len = 0;
@@ -371,12 +395,14 @@ public:
     Ss2022Stream(int fd, Method method, std::vector<uint8_t> key,
                  std::vector<uint8_t> request_salt, std::vector<uint8_t> reply_salt,
                  std::vector<uint8_t> initial_data,
-                 const uint8_t* wire_leftover = nullptr, size_t wire_leftover_len = 0)
+                 const uint8_t* wire_leftover = nullptr, size_t wire_leftover_len = 0,
+                 uint64_t initial_up_counter = 2)
         : fd_(fd),
           method_(method),
           key_(std::move(key)),
           request_salt_(std::move(request_salt)),
           reply_salt_(std::move(reply_salt)),
+          up_counter_(initial_up_counter),
           tx_buf_(kServerTxBufSize),
           read_buf_(std::move(initial_data)),
           read_len_(read_buf_.size()) {
@@ -384,10 +410,11 @@ public:
             wire_rx_.seed(wire_leftover, wire_leftover_len);
         }
         uint8_t subkey[32];
-        derive_subkey(key_.data(), key_.size(), request_salt_.data(), request_salt_.size(),
-                      subkey);
+        derive_session_subkey(method_, key_.data(), key_.size(), request_salt_.data(),
+                              request_salt_.size(), subkey);
         up_.emplace(method_.kind, subkey, key_.size());
-        derive_subkey(key_.data(), key_.size(), reply_salt_.data(), reply_salt_.size(), subkey);
+        derive_session_subkey(method_, key_.data(), key_.size(), reply_salt_.data(),
+                              reply_salt_.size(), subkey);
         down_.emplace(method_.kind, subkey, key_.size());
     }
 
@@ -423,7 +450,7 @@ public:
         up_counter_ += 1;
 
         uint16_t chunk_len = static_cast<uint16_t>((uint16_t(len_plain[0]) << 8) | len_plain[1]);
-        if (chunk_len == 0) return 0;
+        if (chunk_len == 0 || (method_.is_classic() && (chunk_len & 0xC000u) != 0)) return 0;
 
         const size_t sealed_chunk_len = static_cast<size_t>(chunk_len) + kAeadTagLen;
         bool chunk_eof = false;
@@ -494,7 +521,7 @@ public:
             return 0;
         }
         uint16_t chunk_len = static_cast<uint16_t>((uint16_t(len_plain[0]) << 8) | len_plain[1]);
-        if (chunk_len == 0) {
+        if (chunk_len == 0 || (method_.is_classic() && (chunk_len & 0xC000u) != 0)) {
             wire_rx_.consume(kSealedLenSize);
             up_counter_ += 1;
             return 0;
@@ -538,6 +565,25 @@ private:
     bool write_record(const uint8_t* data, size_t length) {
         if (!header_sent_) {
             header_sent_ = true;
+            if (method_.is_classic()) {
+                size_t out_pos = 0;
+                std::memcpy(tx_buf_.data(), reply_salt_.data(), reply_salt_.size());
+                out_pos += reply_salt_.size();
+
+                const uint8_t len_plain[2] = {static_cast<uint8_t>(length >> 8),
+                                              static_cast<uint8_t>(length & 0xFF)};
+                if (!down_->seal_to(0, len_plain, 2, nullptr, 0, tx_buf_.data() + out_pos)) {
+                    return false;
+                }
+                out_pos += kSealedLenSize;
+                if (!down_->seal_to(1, data, length, nullptr, 0, tx_buf_.data() + out_pos)) {
+                    return false;
+                }
+                out_pos += length + kAeadTagLen;
+                down_counter_ = 2;
+                return write_all(fd_, tx_buf_.data(), out_pos);
+            }
+
             uint8_t header_plain[1 + 8 + 32 + 2];
             size_t hp_len = 0;
             header_plain[hp_len++] = 1;  // StreamType::Server
@@ -721,10 +767,18 @@ public:
                 }
 
                 uint8_t subkey[32];
-                derive_subkey(user_key_.data(), user_key_.size(), wire_rx_.data(),
-                              method_.salt_size, subkey);
+                if (!derive_session_subkey(method_, user_key_.data(), user_key_.size(),
+                                           wire_rx_.data(), method_.salt_size, subkey)) {
+                    throw OpenError(OpenError::Kind::Transport);
+                }
                 wire_rx_.consume(method_.salt_size);
                 down_.emplace(method_.kind, subkey, method_.key_size);
+
+                if (method_.is_classic()) {
+                    down_counter_ = 0;
+                    response_header_read_ = true;
+                    continue;
+                }
 
                 const size_t resp_hdr_plain_len = 1 + 8 + method_.salt_size + 2;
                 const size_t resp_hdr_sealed_len = resp_hdr_plain_len + kAeadTagLen;
@@ -810,6 +864,9 @@ public:
             uint16_t chunk_len =
                 static_cast<uint16_t>((uint16_t(len_plain[0]) << 8) | len_plain[1]);
             if (chunk_len == 0) return 0;
+            if (method_.is_classic() && (chunk_len & 0xC000u) != 0) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
 
             const size_t sealed_chunk_len = static_cast<size_t>(chunk_len) + kAeadTagLen;
             bool chunk_eof = false;
@@ -946,6 +1003,20 @@ public:
             }
             if (n == 0) return 0;
 
+            if (method_.is_classic()) {
+                auto parsed = open_classic_udp_packet_view(
+                    method_, user_key_, raw, static_cast<size_t>(n), rx_scratch_);
+                if (!parsed.has_value()) continue;
+                std::vector<uint8_t> salt_vec(raw, raw + method_.salt_size);
+                if (!classic_salt_replay_.check_and_insert(salt_vec)) continue;
+                last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
+                size_t copy_len = std::min(capacity, parsed->payload_len);
+                if (copy_len > 0) {
+                    std::memcpy(buffer, parsed->payload, copy_len);
+                }
+                return copy_len;
+            }
+
             auto parsed = open_udp_server_packet_view(
                 method_, user_key_, xc, raw, static_cast<size_t>(n), rx_scratch_);
             if (!parsed.has_value()) continue;
@@ -966,13 +1037,20 @@ public:
     }
 
     size_t write(const uint8_t* data, size_t length) override {
-        uint64_t pkt_id = packet_id_.fetch_add(1, std::memory_order_relaxed);
-        const XChaChaCipher* xc = xchacha_.has_value() ? &(*xchacha_) : nullptr;
-        if (!seal_udp_client_packet_fast(method_, user_key_, xc, identity_keys_,
-                                         client_session_id_, pkt_id, now_timestamp(),
-                                         destination_.host, destination_.port, data, length,
-                                         tx_wire_)) {
-            throw OpenError(OpenError::Kind::Transport);
+        if (method_.is_classic()) {
+            if (!seal_classic_udp_packet(method_, user_key_, destination_.host, destination_.port,
+                                         data, length, tx_wire_)) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+        } else {
+            uint64_t pkt_id = packet_id_.fetch_add(1, std::memory_order_relaxed);
+            const XChaChaCipher* xc = xchacha_.has_value() ? &(*xchacha_) : nullptr;
+            if (!seal_udp_client_packet_fast(method_, user_key_, xc, identity_keys_,
+                                             client_session_id_, pkt_id, now_timestamp(),
+                                             destination_.host, destination_.port, data, length,
+                                             tx_wire_)) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
         }
         for (;;) {
             ssize_t n = ::send(udp_fd_, tx_wire_.data(), tx_wire_.size(), send_flags());
@@ -998,6 +1076,7 @@ private:
     std::vector<uint8_t> tx_wire_;
     std::vector<uint8_t> rx_scratch_;
     DualSessionReplay server_replay_;
+    SaltReplayFilter classic_salt_replay_;
     std::atomic<bool> closed_{false};
     std::atomic<int64_t> last_activity_sec_{0};
 };
@@ -1128,7 +1207,8 @@ void Ss2022Inbound::rebuild_snapshot_locked() {
 bool Ss2022Inbound::set_server_key(const std::string& key_text) {
     if (cipher_kind_.key_size == 0) return false;
     std::vector<uint8_t> parsed;
-    if (!parse_key_material(key_text, cipher_kind_.key_size, parsed)) return false;
+    std::vector<std::vector<uint8_t>> unused_id;
+    if (!parse_password_keys(cipher_kind_, key_text, parsed, unused_id)) return false;
     std::lock_guard<std::mutex> lock(accounts_mutex_);
     server_key_ = std::move(parsed);
     rebuild_snapshot_locked();
@@ -1300,6 +1380,185 @@ void Ss2022Inbound::handle_connection(int fd) {
         std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeTimeoutMs);
 
     const size_t salt_size = cipher_kind_.salt_size;
+
+    if (cipher_kind_.is_classic()) {
+        // Classic Shadowsocks AEAD (SIP004) TCP handshake:
+        //   [salt (salt_size)] [AEAD(0, BE16(len))] [AEAD(1, SOCKS5_ADDR || initial_data)] ...
+        std::vector<uint8_t> init_buf;
+        init_buf.reserve(2048);
+        if (!read_into_until(fd, init_buf, salt_size + kSealedLenSize, hs_deadline)) {
+            abort_untracked();
+            return;
+        }
+
+        std::vector<uint8_t> salt(init_buf.begin(),
+                                  init_buf.begin() + static_cast<std::ptrdiff_t>(salt_size));
+
+        std::shared_ptr<const AccountSnapshot> snap;
+        {
+            std::lock_guard<std::mutex> lock(accounts_mutex_);
+            snap = account_snapshot_;
+        }
+
+        const std::vector<uint8_t>* matched_key = nullptr;
+        std::string matched_email;
+        uint8_t matched_subkey[32]{};
+        uint16_t chunk0_len = 0;
+
+        auto try_classic_key = [&](const std::vector<uint8_t>& candidate_key,
+                                   const std::string& email) -> bool {
+            uint8_t subkey[32];
+            if (!derive_classic_subkey(candidate_key.data(), candidate_key.size(), salt.data(),
+                                       salt.size(), subkey)) {
+                return false;
+            }
+            AeadCipher attempt(cipher_kind_.kind, subkey, candidate_key.size());
+            uint8_t len_plain[2];
+            if (!attempt.open_to(0, init_buf.data() + salt_size, kSealedLenSize, nullptr, 0,
+                                 len_plain)) {
+                return false;
+            }
+            uint16_t len = static_cast<uint16_t>((uint16_t(len_plain[0]) << 8) | len_plain[1]);
+            if (len == 0 || (len & 0xC000u) != 0) return false;
+            matched_key = &candidate_key;
+            matched_email = email;
+            std::memcpy(matched_subkey, subkey, candidate_key.size());
+            chunk0_len = len;
+            return true;
+        };
+
+        for (const auto& entry : snap->entries) {
+            if (try_classic_key(entry.key, entry.email)) break;
+        }
+        if (matched_key == nullptr && snap->entries.empty() && !snap->server_key.empty()) {
+            (void)try_classic_key(snap->server_key, "ss");
+        }
+        if (matched_key == nullptr) {
+            abort_untracked();
+            return;
+        }
+
+        size_t pos = salt_size + kSealedLenSize;
+        const size_t chunk0_sealed = static_cast<size_t>(chunk0_len) + kAeadTagLen;
+        if (!read_into_until(fd, init_buf, pos + chunk0_sealed, hs_deadline)) {
+            abort_untracked();
+            return;
+        }
+
+        AeadCipher request_cipher(cipher_kind_.kind, matched_subkey, matched_key->size());
+        std::vector<uint8_t> plain_buf(chunk0_len);
+        if (!request_cipher.open_to(1, init_buf.data() + pos, chunk0_sealed, nullptr, 0,
+                                    plain_buf.data())) {
+            abort_untracked();
+            return;
+        }
+        pos += chunk0_sealed;
+        uint64_t up_counter = 2;
+
+        // Post-AEAD salt replay filter (never pollute filter before both counter 0 & 1 verify).
+        {
+            std::lock_guard<std::mutex> lock(replay_mutex_);
+            if (!salt_filter_.check_and_insert(salt)) {
+                abort_untracked();
+                return;
+            }
+        }
+
+        // Decode target SOCKS5 address; handle rare clients that fragment the address across chunks.
+        std::string dst_host;
+        uint16_t dst_port = 0;
+        size_t addr_consumed = 0;
+        for (;;) {
+            size_t at = 0;
+            if (decode_socks_address(plain_buf.data(), plain_buf.size(), at, dst_host, dst_port)) {
+                addr_consumed = at;
+                break;
+            }
+            // Reject obviously malformed address types immediately.
+            if (!plain_buf.empty()) {
+                uint8_t atyp = plain_buf[0];
+                if (atyp != 0x01 && atyp != 0x03 && atyp != 0x04) {
+                    abort_untracked();
+                    return;
+                }
+                if (atyp == 0x01 && plain_buf.size() >= 7) {
+                    abort_untracked();
+                    return;
+                }
+                if (atyp == 0x04 && plain_buf.size() >= 19) {
+                    abort_untracked();
+                    return;
+                }
+                if (atyp == 0x03 && plain_buf.size() >= 2 &&
+                    plain_buf.size() >= static_cast<size_t>(2 + plain_buf[1] + 2)) {
+                    abort_untracked();
+                    return;
+                }
+            }
+            if (plain_buf.size() > 512) {
+                abort_untracked();
+                return;
+            }
+            if (!read_into_until(fd, init_buf, pos + kSealedLenSize, hs_deadline)) {
+                abort_untracked();
+                return;
+            }
+            uint8_t next_len_plain[2];
+            if (!request_cipher.open_to(up_counter, init_buf.data() + pos, kSealedLenSize, nullptr,
+                                        0, next_len_plain)) {
+                abort_untracked();
+                return;
+            }
+            pos += kSealedLenSize;
+            up_counter += 1;
+            uint16_t next_len = static_cast<uint16_t>((uint16_t(next_len_plain[0]) << 8) |
+                                                      next_len_plain[1]);
+            if (next_len == 0 || (next_len & 0xC000u) != 0) {
+                abort_untracked();
+                return;
+            }
+            size_t next_sealed = static_cast<size_t>(next_len) + kAeadTagLen;
+            if (!read_into_until(fd, init_buf, pos + next_sealed, hs_deadline)) {
+                abort_untracked();
+                return;
+            }
+            size_t old_sz = plain_buf.size();
+            plain_buf.resize(old_sz + next_len);
+            if (!request_cipher.open_to(up_counter, init_buf.data() + pos, next_sealed, nullptr, 0,
+                                        plain_buf.data() + old_sz)) {
+                abort_untracked();
+                return;
+            }
+            pos += next_sealed;
+            up_counter += 1;
+        }
+
+        std::vector<uint8_t> initial_data(
+            plain_buf.begin() + static_cast<std::ptrdiff_t>(addr_consumed), plain_buf.end());
+
+        std::vector<uint8_t> reply_salt(salt_size);
+        if (::getentropy(reply_salt.data(), reply_salt.size()) != 0) {
+            abort_untracked();
+            return;
+        }
+
+        set_socket_timeouts(fd, kSteadyIdleTimeoutMs);
+
+        const uint8_t* leftover_ptr =
+            (init_buf.size() > pos) ? (init_buf.data() + pos) : nullptr;
+        const size_t leftover_len = (init_buf.size() > pos) ? (init_buf.size() - pos) : 0;
+
+        auto stream = std::make_shared<Ss2022Stream>(fd, cipher_kind_, *matched_key,
+                                                     std::move(salt), std::move(reply_salt),
+                                                     std::move(initial_data), leftover_ptr,
+                                                     leftover_len, up_counter);
+        Handoff flow{tag_, std::move(matched_email),
+                     Destination{dst_host, dst_port, Transport::Tcp}, stream};
+        outbound_.dispatch_node(std::move(flow), stats_);
+        untrack_fd(fd);
+        return;
+    }
+
     constexpr size_t kHeaderPlainLen = 1 + 8 + 2;
     constexpr size_t kSealedHeaderLen = kHeaderPlainLen + kAeadTagLen;  // 27 bytes
 
@@ -1525,8 +1784,50 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
     const std::string* matched_email_ptr = nullptr;
     static const std::string kDefaultEmail = "ss2022";
 
-    // 1. O(1) EIH lookup first when multi-user EIH is configured.
-    if (cipher_kind_.supports_eih && !snap->server_key.empty() && !snap->index_by_hash.empty()) {
+    // 1. Classic Shadowsocks AEAD UDP (stateless per-packet random salt + AEAD nonce 0).
+    if (cipher_kind_.is_classic()) {
+        std::optional<ClassicUdpPacketView> classic_pkt;
+        for (const auto& entry : snap->entries) {
+            if (auto p = open_classic_udp_packet_view(cipher_kind_, entry.key, data, length,
+                                                      scratch)) {
+                classic_pkt = std::move(p);
+                matched_key = &entry.key;
+                matched_user_hash = entry.hash;
+                matched_email_ptr = &entry.email;
+                break;
+            }
+        }
+        if (!classic_pkt.has_value() && snap->entries.empty() && !snap->server_key.empty()) {
+            if (auto p = open_classic_udp_packet_view(cipher_kind_, snap->server_key, data, length,
+                                                      scratch)) {
+                classic_pkt = std::move(p);
+                matched_key = &snap->server_key;
+                matched_user_hash = snap->server_key_hash;
+                matched_email_ptr = &kDefaultEmail;
+            }
+        }
+        if (!classic_pkt.has_value() || matched_key == nullptr || matched_email_ptr == nullptr ||
+            classic_pkt->host.size() > 255) {
+            return;
+        }
+        {
+            std::vector<uint8_t> pkt_salt(data, data + cipher_kind_.salt_size);
+            std::lock_guard<std::mutex> lock(replay_mutex_);
+            if (!salt_filter_.check_and_insert(pkt_salt)) return;
+        }
+        UdpClientPacket pkt;
+        pkt.client_session_id = hash_sockaddr(from);
+        pkt.packet_id = 0;
+        pkt.timestamp = now_timestamp();
+        pkt.host = std::move(classic_pkt->host);
+        pkt.port = classic_pkt->port;
+        pkt.payload.assign(classic_pkt->payload, classic_pkt->payload + classic_pkt->payload_len);
+        parsed = std::move(pkt);
+    }
+
+    // 1b. O(1) EIH lookup first when multi-user EIH is configured (SIP022).
+    if (!parsed.has_value() && cipher_kind_.supports_eih && !snap->server_key.empty() &&
+        !snap->index_by_hash.empty()) {
         const AccountSnapshot::Entry* eih_entry = nullptr;
         auto eih_res = open_udp_client_packet_eih_fast(
             cipher_kind_, snap->server_key,
@@ -1546,8 +1847,8 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         }
     }
 
-    // 2. Direct single-user key lookup fallback.
-    if (!parsed.has_value()) {
+    // 2. Direct single-user key lookup fallback (SIP022).
+    if (!parsed.has_value() && !cipher_kind_.is_classic()) {
         for (const auto& entry : snap->entries) {
             if (auto p = open_udp_client_packet_direct_fast(
                     cipher_kind_, entry.key, entry.xchacha.get(), data, length, scratch)) {
@@ -1560,7 +1861,8 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
             }
         }
     }
-    if (!parsed.has_value() && snap->entries.empty() && !snap->server_key.empty()) {
+    if (!parsed.has_value() && !cipher_kind_.is_classic() && snap->entries.empty() &&
+        !snap->server_key.empty()) {
         if (auto p = open_udp_client_packet_direct_fast(cipher_kind_, snap->server_key,
                                                         snap->server_xchacha.get(), data, length,
                                                         scratch)) {
@@ -1633,7 +1935,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
     std::shared_ptr<Ss2022UdpTargetStream> stream;
     {
         std::lock_guard<std::mutex> slock(session->mutex);
-        if (!session->replay.accept(parsed->packet_id)) return;
+        if (!cipher_kind_.is_classic() && !session->replay.accept(parsed->packet_id)) return;
         session->peer = from;
         session->peer_len = static_cast<socklen_t>(from_len);
 
@@ -1648,19 +1950,26 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
             stream->set_reply([state, session, method_copy, reply_host, reply_port](
                                   const uint8_t* payload, size_t payload_len) {
                 if (state->stopping.load() || state->udp_fd < 0) return;
-                uint64_t spkt_id =
-                    session->server_packet_id.fetch_add(1, std::memory_order_relaxed);
                 thread_local std::vector<uint8_t> reply_wire;
                 if (reply_wire.capacity() > 65'536) {
                     std::vector<uint8_t>().swap(reply_wire);
                 }
-                if (!seal_udp_server_packet_fast(method_copy, session->user_key,
-                                                 session->xchacha.get(),
-                                                 session->server_session_id, spkt_id,
-                                                 now_timestamp(), session->client_session_id,
-                                                 reply_host, reply_port, payload, payload_len,
-                                                 reply_wire)) {
-                    return;
+                if (method_copy.is_classic()) {
+                    if (!seal_classic_udp_packet(method_copy, session->user_key, reply_host,
+                                                 reply_port, payload, payload_len, reply_wire)) {
+                        return;
+                    }
+                } else {
+                    uint64_t spkt_id =
+                        session->server_packet_id.fetch_add(1, std::memory_order_relaxed);
+                    if (!seal_udp_server_packet_fast(method_copy, session->user_key,
+                                                     session->xchacha.get(),
+                                                     session->server_session_id, spkt_id,
+                                                     now_timestamp(), session->client_session_id,
+                                                     reply_host, reply_port, payload, payload_len,
+                                                     reply_wire)) {
+                        return;
+                    }
                 }
                 sockaddr_storage peer_copy{};
                 socklen_t peer_len_copy = 0;
@@ -1752,8 +2061,49 @@ LandFn make_ss2022_landing(Ss2022LandingConfig config) {
             }
 
             uint8_t up_subkey[32];
-            derive_subkey(ukey.data(), ukey.size(), request_salt.data(), request_salt.size(),
-                          up_subkey);
+            if (!derive_session_subkey(method, ukey.data(), ukey.size(), request_salt.data(),
+                                       request_salt.size(), up_subkey)) {
+                ::close(fd);
+                throw OpenError(OpenError::Kind::Transport);
+            }
+
+            if (method.is_classic()) {
+                uint8_t addr_buf[MAX_ENCODED_SOCKS_ADDR_LEN];
+                size_t addr_len =
+                    encode_socks_address_to(destination.host, destination.port, addr_buf);
+                if (addr_len == 0 || addr_len > kMaxWriteChunk) {
+                    ::close(fd);
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                const uint8_t len_plain[2] = {static_cast<uint8_t>(addr_len >> 8),
+                                              static_cast<uint8_t>(addr_len & 0xFF)};
+                std::vector<uint8_t> wire(request_salt.size() + kSealedLenSize +
+                                          (addr_len + kAeadTagLen));
+                size_t wpos = 0;
+                std::memcpy(wire.data(), request_salt.data(), request_salt.size());
+                wpos += request_salt.size();
+
+                AeadCipher handshake_cipher(method.kind, up_subkey, method.key_size);
+                if (!handshake_cipher.seal_to(0, len_plain, 2, nullptr, 0, wire.data() + wpos)) {
+                    ::close(fd);
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                wpos += kSealedLenSize;
+                if (!handshake_cipher.seal_to(1, addr_buf, addr_len, nullptr, 0,
+                                              wire.data() + wpos)) {
+                    ::close(fd);
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                wpos += addr_len + kAeadTagLen;
+                if (!write_all(fd, wire.data(), wpos)) {
+                    ::close(fd);
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+                struct timeval zero_tv{};
+                ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+                return std::make_shared<Ss2022TcpLandingStream>(
+                    fd, method, ukey, std::move(request_salt), up_subkey);
+            }
 
             // Build first payload chunk: [SOCKS_ADDR | padding_len(2 BE, 16..64) | padding].
             // Non-zero padding when initial payload is empty is required by the official

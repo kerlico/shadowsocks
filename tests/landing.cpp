@@ -429,6 +429,90 @@ int main() {
     test_cipher_tcp_and_udp("2022-blake3-aes-256-gcm", kKey32A_B64, tcp_echo, udp_echo);
     test_cipher_tcp_and_udp("2022-blake3-chacha20-poly1305", kKey32A_B64, tcp_echo, udp_echo);
 
+    // 1b. All 3 Classic Shadowsocks AEAD (SIP004) ciphers over TCP + UDP + multi-user + replay!
+    test_cipher_tcp_and_udp("aes-128-gcm", "classic-pass-128", tcp_echo, udp_echo);
+    test_cipher_tcp_and_udp("aes-256-gcm", "classic-pass-256", tcp_echo, udp_echo);
+    test_cipher_tcp_and_udp("chacha20-ietf-poly1305", "classic-pass-chacha", tcp_echo, udp_echo);
+
+    // Multi-user classic SS AEAD + TCP & UDP salt replay rejection.
+    {
+        Outbound out;
+        Stats stats;
+        Ss2022Inbound tcp_in("ss-classic-multi-tcp", out, stats, "aes-256-gcm");
+        assert(tcp_in.add_user({"alice@ss", "alice-secret-pw"}));
+        assert(tcp_in.add_user({"bob@ss", "bob-secret-pw"}));
+        assert(tcp_in.listen("127.0.0.1", 0, Transport::Tcp));
+
+        Ss2022Inbound udp_in("ss-classic-multi-udp", out, stats, "chacha20-ietf-poly1305");
+        assert(udp_in.add_user({"alice@ss", "alice-udp-pw"}));
+        assert(udp_in.add_user({"bob@ss", "bob-udp-pw"}));
+        assert(udp_in.listen_udp("127.0.0.1", 0));
+
+        // Both Alice and Bob authenticate independently on TCP and UDP.
+        for (const auto& [pw, msg] : std::vector<std::pair<std::string, std::string>>{
+                 {"alice-secret-pw", "hello-alice-classic"},
+                 {"bob-secret-pw", "hello-bob-classic"}}) {
+            auto dial = make_ss2022_landing({"127.0.0.1", tcp_in.bound_port(), "aes-256-gcm", pw,
+                                             nullptr});
+            auto s = dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            assert(s->write(reinterpret_cast<const uint8_t*>(msg.data()), msg.size()) ==
+                   msg.size());
+            std::vector<uint8_t> buf(msg.size());
+            read_all_exact(*s, buf.data(), buf.size());
+            assert(std::string(buf.begin(), buf.end()) == msg);
+        }
+        assert(stats.get("user>>>alice@ss>>>traffic>>>uplink") >= 19);
+        assert(stats.get("user>>>bob@ss>>>traffic>>>uplink") >= 17);
+
+        // Wrong password is rejected cleanly.
+        {
+            auto bad_dial = make_ss2022_landing(
+                {"127.0.0.1", tcp_in.bound_port(), "aes-256-gcm", "wrong-pw", nullptr});
+            auto s = bad_dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            bool failed = false;
+            try {
+                uint8_t b[16];
+                if (s->read(b, sizeof(b)) == 0) failed = true;
+            } catch (...) {
+                failed = true;
+            }
+            assert(failed);
+        }
+
+        // Classic UDP salt replay: replaying the exact same wire packet must be dropped!
+        {
+            auto cm = *ss2022::parse_method("chacha20-ietf-poly1305");
+            std::vector<uint8_t> key;
+            std::vector<std::vector<uint8_t>> unused;
+            assert(ss2022::parse_password_keys(cm, "alice-udp-pw", key, unused));
+            const uint8_t payload[] = "classic-replay-test";
+            std::vector<uint8_t> wire;
+            assert(ss2022::seal_classic_udp_packet(cm, key, "127.0.0.1", udp_echo, payload,
+                                                   sizeof(payload) - 1, wire));
+            int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(fd >= 0);
+            struct timeval tv{0, 400000};
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons(udp_in.bound_port());
+            assert(::sendto(fd, wire.data(), wire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+                   static_cast<ssize_t>(wire.size()));
+            uint8_t rbuf[512];
+            ssize_t rn1 = ::recv(fd, rbuf, sizeof(rbuf), 0);
+            assert(rn1 > 0);
+            // Replay exact same packet: server must silently drop it!
+            assert(::sendto(fd, wire.data(), wire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+                   static_cast<ssize_t>(wire.size()));
+            ssize_t rn2 = ::recv(fd, rbuf, sizeof(rbuf), 0);
+            ::close(fd);
+            assert(rn2 < 0);
+        }
+    }
+
     // 2. Multi-user EIH (`iPSK:uPSK`) for AES-128-GCM and AES-256-GCM over TCP + UDP.
     test_eih_multiuser("2022-blake3-aes-128-gcm", kServerKey16_B64, kKey16A_B64, kKey16B_B64,
                        tcp_echo, udp_echo);

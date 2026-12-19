@@ -46,20 +46,40 @@ enum class CipherKind {
     ChaCha20Poly1305,
 };
 
+enum class Edition {
+    Ss2022,
+    ClassicAead,
+};
+
 struct Method {
     const char* name{nullptr};
     size_t key_size{0};   // 16 or 32 bytes
     size_t salt_size{0};  // 16 or 32 bytes
     CipherKind kind{CipherKind::Aes128Gcm};
     bool supports_eih{false};
+    Edition edition{Edition::Ss2022};
+
+    bool is_classic() const noexcept { return edition == Edition::ClassicAead; }
 };
 
-// Parses the three official SIP022 AEAD-2022 ciphers; older shadowsocks is rejected.
+// Parses official SIP022 AEAD-2022 ciphers and classic SIP004 AEAD ciphers
+// (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`); legacy stream ciphers are rejected.
 std::optional<Method> parse_method(const std::string& name);
+
+// Classic Shadowsocks EVP_BytesToKey (MD5) master key derivation from UTF-8 password.
+bool evp_bytes_to_key(const std::string& password, size_t key_size, std::vector<uint8_t>& out);
+
+// Classic Shadowsocks AEAD subkey: HKDF-SHA1(ikm=key, salt=salt, info="ss-subkey").
+bool derive_classic_subkey(const uint8_t* key, size_t key_size, const uint8_t* salt,
+                           size_t salt_size, uint8_t* out);
 
 // Session subkey: blake3 derive_key("shadowsocks 2022 session subkey", key || salt).
 void derive_subkey(const uint8_t* key, size_t key_size, const uint8_t* salt,
                    size_t salt_size, uint8_t* out);
+
+// Dispatches to HKDF-SHA1 for classic AEAD or BLAKE3 for SIP022.
+bool derive_session_subkey(const Method& method, const uint8_t* key, size_t key_size,
+                           const uint8_t* salt, size_t salt_size, uint8_t* out);
 
 // EIH identity subkey: blake3 derive_key("shadowsocks 2022 identity subkey", key || salt).
 void derive_identity_subkey(const uint8_t* key, size_t key_size, const uint8_t* salt,
@@ -239,6 +259,23 @@ struct UdpServerPacketView {
     const uint8_t* payload{nullptr};
     size_t payload_len{0};
 };
+
+// Classic Shadowsocks AEAD UDP wire format (SIP004):
+//   [salt (salt_size)] [AEAD(nonce=0, SOCKS5_ADDR || payload)]
+struct ClassicUdpPacketView {
+    std::string host;
+    uint16_t port{0};
+    const uint8_t* payload{nullptr};
+    size_t payload_len{0};
+};
+
+bool seal_classic_udp_packet(const Method& method, const std::vector<uint8_t>& key,
+                             std::string_view host, uint16_t port, const uint8_t* payload,
+                             size_t payload_len, std::vector<uint8_t>& out);
+
+std::optional<ClassicUdpPacketView> open_classic_udp_packet_view(
+    const Method& method, const std::vector<uint8_t>& key, const uint8_t* data, size_t length,
+    std::vector<uint8_t>& scratch);
 
 // Fast UDP codecs reusing pre-initialized `XChaChaCipher` and caller scratch buffers.
 bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t>& user_key,
