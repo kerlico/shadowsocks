@@ -25,12 +25,14 @@
 ///   Timestamp window: 30 seconds either way (SERVER_STREAM_TIMESTAMP_MAX_DIFF).
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -79,6 +81,8 @@ bool parse_password_keys(const Method& method, const std::string& password,
                          std::vector<std::vector<uint8_t>>& identity_keys);
 
 // Encodes/decodes SOCKS5-style target addresses (0x01 IPv4, 0x03 domain, 0x04 IPv6).
+constexpr size_t MAX_ENCODED_SOCKS_ADDR_LEN = 1 + 1 + 255 + 2;
+size_t encode_socks_address_to(std::string_view host, uint16_t port, uint8_t* out);
 bool encode_socks_address(const std::string& host, uint16_t port, std::vector<uint8_t>& out);
 bool decode_socks_address(const uint8_t* data, size_t length, size_t& offset,
                           std::string& host, uint16_t& port);
@@ -90,6 +94,7 @@ constexpr size_t MAX_PADDING_SIZE = 900;
 
 // AEAD cipher (AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305) with the official
 // SIP022 12-byte little-endian counter nonce scheme starting at 0.
+// Uses inline storage so stack/member instances perform zero heap allocations.
 class AeadCipher {
 public:
     AeadCipher(const uint8_t* key, size_t key_size);
@@ -98,24 +103,61 @@ public:
     AeadCipher(const AeadCipher&) = delete;
     AeadCipher& operator=(const AeadCipher&) = delete;
 
+    // Zero-allocation raw buffer AEAD operations.
+    // `seal_to` writes `length + 16` bytes to `out` (`out` may alias `plaintext`).
+    bool seal_to(uint64_t counter, const uint8_t* plaintext, size_t length,
+                 const uint8_t* additional, size_t additional_length,
+                 uint8_t* out) const;
+
+    // `ciphertext` includes its trailing 16-byte tag (`length >= 16`).
+    // `open_to` writes `length - 16` bytes to `out` (`out` may alias `ciphertext`).
+    bool open_to(uint64_t counter, const uint8_t* ciphertext, size_t length,
+                 const uint8_t* additional, size_t additional_length,
+                 uint8_t* out) const;
+
+    bool seal_nonce_to(const uint8_t* nonce, size_t nonce_len, const uint8_t* plaintext,
+                       size_t length, uint8_t* out) const;
+    bool open_nonce_to(const uint8_t* nonce, size_t nonce_len, const uint8_t* ciphertext,
+                       size_t length, uint8_t* out) const;
+
     bool seal(uint64_t counter, const uint8_t* plaintext, size_t length,
               const uint8_t* additional, size_t additional_length,
-              std::vector<uint8_t>& out);
+              std::vector<uint8_t>& out) const;
 
     // `ciphertext` includes its trailing 16-byte tag.
     bool open(uint64_t counter, const uint8_t* ciphertext, size_t length,
               const uint8_t* additional, size_t additional_length,
-              std::vector<uint8_t>& out);
+              std::vector<uint8_t>& out) const;
 
     // Explicit 12-byte nonce variants (used by AES-GCM UDP separate-header nonce).
     bool seal_nonce(const uint8_t* nonce, size_t nonce_len, const uint8_t* plaintext,
-                    size_t length, std::vector<uint8_t>& out);
+                    size_t length, std::vector<uint8_t>& out) const;
     bool open_nonce(const uint8_t* nonce, size_t nonce_len, const uint8_t* ciphertext,
-                    size_t length, std::vector<uint8_t>& out);
+                    size_t length, std::vector<uint8_t>& out) const;
 
 private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
+    alignas(std::max_align_t) std::byte storage_[640];
+};
+
+// Pre-initialized XChaCha20-Poly1305 AEAD context for 2022-blake3-chacha20-poly1305 UDP.
+// Immutable and thread-safe after construction so one instance can be shared across packets.
+class XChaChaCipher {
+public:
+    XChaChaCipher(const uint8_t* key, size_t key_size);
+    ~XChaChaCipher();
+    XChaChaCipher(const XChaChaCipher&) = delete;
+    XChaChaCipher& operator=(const XChaChaCipher&) = delete;
+
+    bool valid() const;
+    // Writes `length + 16` bytes to `out` (`out` may alias `plaintext`).
+    bool seal_to(const uint8_t nonce[24], const uint8_t* plaintext, size_t length,
+                 uint8_t* out) const;
+    // Requires `length >= 16`; writes `length - 16` bytes to `out` (`out` may alias `ciphertext`).
+    bool open_to(const uint8_t nonce[24], const uint8_t* ciphertext, size_t length,
+                 uint8_t* out) const;
+
+private:
+    alignas(std::max_align_t) std::byte storage_[640];
 };
 
 // The decrypted first header: stream type, timestamp, next-chunk length.
@@ -126,6 +168,7 @@ struct HeaderStart {
 };
 
 // Parses the decrypted client header start (1 + 8 + 2 bytes).
+std::optional<HeaderStart> parse_header_start(const uint8_t* data, size_t length);
 std::optional<HeaderStart> parse_header_start(const std::vector<uint8_t>& chunk);
 
 // The first payload chunk after decryption: target address, optional
@@ -137,6 +180,7 @@ struct Request {
 };
 
 // Parses the decrypted payload chunk. `chunk` must hold `length` bytes.
+std::optional<Request> parse_request(const uint8_t* data, size_t length);
 std::optional<Request> parse_request(const std::vector<uint8_t>& chunk);
 
 // ------------------------ SIP022 UDP Wire Format ----------------------------
@@ -183,5 +227,45 @@ bool seal_udp_server_packet(const Method& method, const std::vector<uint8_t>& us
 std::optional<UdpServerPacket> open_udp_server_packet(const Method& method,
                                                       const std::vector<uint8_t>& user_key,
                                                       const uint8_t* data, size_t length);
+
+// Zero-copy view into a caller-owned scratch buffer for client UDP receive.
+struct UdpServerPacketView {
+    uint64_t server_session_id{};
+    uint64_t packet_id{};
+    uint64_t timestamp{};
+    uint64_t client_session_id{};
+    const uint8_t* payload{nullptr};
+    size_t payload_len{0};
+};
+
+// Fast UDP codecs reusing pre-initialized `XChaChaCipher` and caller scratch buffers.
+bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t>& user_key,
+                                 const XChaChaCipher* xchacha,
+                                 const std::vector<std::vector<uint8_t>>& identity_keys,
+                                 uint64_t client_session_id, uint64_t packet_id,
+                                 uint64_t timestamp, std::string_view host, uint16_t port,
+                                 const uint8_t* payload, size_t payload_len,
+                                 std::vector<uint8_t>& out);
+
+std::optional<UdpClientPacket> open_udp_client_packet_direct_fast(
+    const Method& method, const std::vector<uint8_t>& key, const XChaChaCipher* xchacha,
+    const uint8_t* data, size_t length, std::vector<uint8_t>& scratch);
+
+std::optional<std::pair<std::array<uint8_t, 16>, UdpClientPacket>> open_udp_client_packet_eih_fast(
+    const Method& method, const std::vector<uint8_t>& server_key,
+    const std::function<const std::vector<uint8_t>*(const std::array<uint8_t, 16>&)>&
+        lookup_user_key,
+    const uint8_t* data, size_t length, std::vector<uint8_t>& scratch);
+
+bool seal_udp_server_packet_fast(const Method& method, const std::vector<uint8_t>& user_key,
+                                 const XChaChaCipher* xchacha, uint64_t server_session_id,
+                                 uint64_t packet_id, uint64_t timestamp,
+                                 uint64_t client_session_id, std::string_view host, uint16_t port,
+                                 const uint8_t* payload, size_t payload_len,
+                                 std::vector<uint8_t>& out);
+
+std::optional<UdpServerPacketView> open_udp_server_packet_view(
+    const Method& method, const std::vector<uint8_t>& user_key, const XChaChaCipher* xchacha,
+    const uint8_t* data, size_t length, std::vector<uint8_t>& scratch);
 
 }  // namespace kerlico::ss2022

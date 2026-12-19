@@ -67,6 +67,34 @@ int main() {
 
         sealed[0] ^= 1;
         assert(!cipher.open(1, sealed.data(), sealed.size(), nullptr, 0, opened));
+
+        // Zero-allocation `seal_to` / `open_to` (out-of-place, in-place, AAD, and empty payload).
+        const uint8_t aad[] = {0xAA, 0xBB, 0xCC};
+        uint8_t buf[64]{};
+        std::memcpy(buf, message.data(), message.size());
+        assert(cipher.seal_to(7, buf, message.size(), aad, sizeof(aad), buf));
+        assert(std::memcmp(buf, message.data(), message.size()) != 0);
+        uint8_t bad_out[64]{};
+        assert(!cipher.open_to(7, buf, message.size() + 16, nullptr, 0, bad_out));
+        assert(cipher.open_to(7, buf, message.size() + 16, aad, sizeof(aad), buf));
+        assert(std::memcmp(buf, message.data(), message.size()) == 0);
+
+        uint8_t empty_tag[16]{};
+        assert(cipher.seal_to(8, nullptr, 0, nullptr, 0, empty_tag));
+        assert(cipher.open_to(8, empty_tag, sizeof(empty_tag), nullptr, 0, nullptr));
+        empty_tag[15] ^= 0x80;
+        assert(!cipher.open_to(8, empty_tag, sizeof(empty_tag), nullptr, 0, nullptr));
+
+        // Cached XChaChaCipher roundtrip (in-place & tamper check).
+        XChaChaCipher xchacha(sub_a, 32);
+        assert(xchacha.valid());
+        uint8_t xnonce[24];
+        for (size_t i = 0; i < sizeof(xnonce); ++i) xnonce[i] = static_cast<uint8_t>(i + 1);
+        uint8_t xbuf[64]{};
+        std::memcpy(xbuf, message.data(), message.size());
+        assert(xchacha.seal_to(xnonce, xbuf, message.size(), xbuf));
+        assert(xchacha.open_to(xnonce, xbuf, message.size() + 16, xbuf));
+        assert(std::memcmp(xbuf, message.data(), message.size()) == 0);
     }
 
     // Base64 and EIH `iPSK:uPSK` key parsing.

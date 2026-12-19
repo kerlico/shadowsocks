@@ -278,13 +278,20 @@ void test_cipher_tcp_and_udp(const std::string& method, const std::string& key_b
         read_all_exact(*stream, echoed.data(), echoed.size());
         assert(echoed == big);
 
-        // Second distinct write/read round on the same stream (counters 4/5+).
-        const char* follow = "follow-up-chunk";
+        // Second distinct write/read round on the same stream (counters 4/5+),
+        // reading directly into a large caller buffer (`capacity >= chunk_len`) + half-close.
+        const char* follow = "follow-up-chunk-direct-open-to";
         size_t flen = std::strlen(follow);
         assert(stream->write(reinterpret_cast<const uint8_t*>(follow), flen) == flen);
-        std::vector<uint8_t> fbuf(flen);
-        read_all_exact(*stream, fbuf.data(), flen);
-        assert(std::memcmp(fbuf.data(), follow, flen) == 0);
+        stream->close_write();
+        uint8_t direct_buf[128]{};
+        size_t direct_got = 0;
+        while (direct_got < flen) {
+            size_t n = stream->read(direct_buf + direct_got, sizeof(direct_buf) - direct_got);
+            assert(n > 0);
+            direct_got += n;
+        }
+        assert(std::memcmp(direct_buf, follow, flen) == 0);
     }
 
     // UDP: multiple datagrams on the same session.

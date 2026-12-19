@@ -46,13 +46,15 @@ public:
     bool remove_user(const std::string& email);
 
 private:
+    struct AccountSnapshot;
     struct UdpState;
 
+    void rebuild_snapshot_locked();
     void serve();
     void handle_connection(int fd);
     void serve_udp();
     void handle_udp_packet(const uint8_t* data, size_t length, const sockaddr_storage& from,
-                           uint32_t from_len);
+                           uint32_t from_len, std::vector<uint8_t>& scratch);
 
     std::string tag_;
     Outbound& outbound_;
@@ -64,6 +66,7 @@ private:
     std::vector<uint8_t> server_key_;
     std::map<std::vector<uint8_t>, std::string> accounts_;  // user key -> email
     std::map<std::array<uint8_t, 16>, std::pair<std::vector<uint8_t>, std::string>> by_hash_;
+    std::shared_ptr<const AccountSnapshot> account_snapshot_;
 
     // Salt replay filter: recently seen salts are rejected.
     std::mutex replay_mutex_;
