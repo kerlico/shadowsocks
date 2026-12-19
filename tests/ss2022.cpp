@@ -1,32 +1,39 @@
 // ss2022 unit tests against the official wire format (shadowsocks-rust
-// SIP022): method parsing, subkey derivation, AEAD roundtrip with the 2022
-// counter nonce, header start parsing, and request parsing for all three
-// address types with padding.
+// SIP022): method parsing (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305),
+// subkey & identity subkey derivation, AEAD roundtrip with the official
+// 12-byte little-endian counter nonce, key decoding (hex, base64, iPSK:uPSK),
+// TCP header/request parsing, and UDP packet codecs (AES-GCM, EIH, XChaCha20).
 
 #include "../ss2022.hpp"
+
+#include <openssl/aead.h>
 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
 
 using namespace kerlico::ss2022;
 
 int main() {
-    // Only the two 2022 ciphers parse; everything else is rejected.
+    // All three official SIP022 ciphers parse; legacy ciphers are rejected.
     auto m128 = parse_method("2022-blake3-aes-128-gcm");
     auto m256 = parse_method("2022-blake3-aes-256-gcm");
-    assert(m128.has_value() && m128->key_size == 16 && m128->salt_size == 16);
-    assert(m256.has_value() && m256->key_size == 32 && m256->salt_size == 32);
+    auto mchacha = parse_method("2022-blake3-chacha20-poly1305");
+    assert(m128.has_value() && m128->key_size == 16 && m128->salt_size == 16 &&
+           m128->kind == CipherKind::Aes128Gcm && m128->supports_eih);
+    assert(m256.has_value() && m256->key_size == 32 && m256->salt_size == 32 &&
+           m256->kind == CipherKind::Aes256Gcm && m256->supports_eih);
+    assert(mchacha.has_value() && mchacha->key_size == 32 && mchacha->salt_size == 32 &&
+           mchacha->kind == CipherKind::ChaCha20Poly1305 && !mchacha->supports_eih);
     assert(!parse_method("aes-256-gcm").has_value());
-    assert(!parse_method("2022-blake3-chacha20-poly1305").has_value());
+    assert(!parse_method("chacha20-ietf-poly1305").has_value());
 
     // Subkey derivation is deterministic, salt- and key-sensitive.
     uint8_t key[32];
-    for (size_t i = 0; i < sizeof key; ++i) key[i] = uint8_t(i);
+    for (size_t i = 0; i < sizeof(key); ++i) key[i] = uint8_t(i);
     uint8_t salt_a[32], salt_b[32];
-    std::memset(salt_a, 0xaa, sizeof salt_a);
-    std::memset(salt_b, 0xbb, sizeof salt_b);
+    std::memset(salt_a, 0xaa, sizeof(salt_a));
+    std::memset(salt_b, 0xbb, sizeof(salt_b));
     uint8_t sub_a[32], sub_a2[32], sub_b[32];
     derive_subkey(key, 32, salt_a, 32, sub_a);
     derive_subkey(key, 32, salt_a, 32, sub_a2);
@@ -35,60 +42,72 @@ int main() {
     assert(std::memcmp(sub_a, sub_b, 32) != 0);
     assert(std::memcmp(sub_a, key, 32) != 0);
 
-    // AEAD roundtrip; the 2022 nonce counter must match exactly.
+    // AEAD roundtrip + verify little-endian counter nonce matches official shadowsocks-rust.
     {
-        AeadCipher cipher(sub_a, 32);
+        AeadCipher cipher(CipherKind::ChaCha20Poly1305, sub_a, 32);
         std::vector<uint8_t> message = {1, 2, 3, 4, 5};
         std::vector<uint8_t> sealed, opened;
-        assert(cipher.seal(0, message.data(), message.size(), nullptr, 0, sealed));
+        assert(cipher.seal(1, message.data(), message.size(), nullptr, 0, sealed));
         assert(sealed.size() == message.size() + 16);
-        assert(cipher.open(0, sealed.data(), sealed.size(), nullptr, 0, opened));
+        assert(cipher.open(1, sealed.data(), sealed.size(), nullptr, 0, opened));
         assert(opened == message);
 
-        assert(cipher.seal(7, message.data(), message.size(), nullptr, 0, sealed));
-        assert(!cipher.open(0, sealed.data(), sealed.size(), nullptr, 0, opened));
-        assert(cipher.open(7, sealed.data(), sealed.size(), nullptr, 0, opened));
-        assert(opened == message);
+        // Explicitly verify counter=1 uses little-endian nonce [1, 0, ..., 0].
+        EVP_AEAD_CTX raw_ctx{};
+        assert(EVP_AEAD_CTX_init(&raw_ctx, EVP_aead_chacha20_poly1305(), sub_a, 32, 16, nullptr) ==
+               1);
+        uint8_t le_nonce[12] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        uint8_t raw_plain[16]{};
+        size_t raw_len = 0;
+        assert(EVP_AEAD_CTX_open(&raw_ctx, raw_plain, &raw_len, sizeof(raw_plain), le_nonce, 12,
+                                 sealed.data(), sealed.size(), nullptr, 0) == 1);
+        EVP_AEAD_CTX_cleanup(&raw_ctx);
+        assert(raw_len == message.size());
+        assert(std::memcmp(raw_plain, message.data(), raw_len) == 0);
 
-        sealed[0] ^= 1;  // tamper
-        assert(!cipher.open(7, sealed.data(), sealed.size(), nullptr, 0, opened));
+        sealed[0] ^= 1;
+        assert(!cipher.open(1, sealed.data(), sealed.size(), nullptr, 0, opened));
+    }
+
+    // Base64 and EIH `iPSK:uPSK` key parsing.
+    {
+        // 16 bytes 0x00..0x0f in base64 is "AAECAwQFBgcICQoLDA0ODw=="
+        std::vector<uint8_t> k16;
+        assert(parse_key_material("AAECAwQFBgcICQoLDA0ODw==", 16, k16));
+        for (size_t i = 0; i < 16; ++i) assert(k16[i] == i);
+
+        std::vector<uint8_t> ukey;
+        std::vector<std::vector<uint8_t>> id_keys;
+        assert(parse_password_keys(
+            *m128, "AAECAwQFBgcICQoLDA0ODw==:00112233445566778899aabbccddeeff", ukey, id_keys));
+        assert(id_keys.size() == 1 && id_keys[0] == k16);
+        assert(ukey.size() == 16 && ukey[1] == 0x11);
     }
 
     // Header start: type 0, big-endian timestamp, next-chunk length.
     {
-        std::vector<uint8_t> chunk = {
-            0,
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
-            0x01, 0x00};
+        std::vector<uint8_t> chunk = {0, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01,
+                                      0x00};
         auto header = parse_header_start(chunk);
         assert(header.has_value());
         assert(header->timestamp == 0x0123456789abcdefULL);
         assert(header->length == 0x0100);
-        // A server-type byte (1) never appears in a client request.
         chunk[0] = 1;
         assert(!parse_header_start(chunk).has_value());
     }
 
-    // Request chunk: IPv4 target with padding, then initial data.
+    // Request chunk: IPv4, Domain, IPv6, and bounds checks.
     {
-        std::vector<uint8_t> chunk = {
-            0x01, 10, 0, 0, 1,             // 10.0.0.1
-            0x01, 0xbb,                    // port 443
-            0x00, 0x04,                    // padding_size 4
-            9, 9, 9, 9,                    // padding
-            'x', 'y'                       // initial data
-        };
+        std::vector<uint8_t> chunk = {0x01, 10, 0, 0, 1, 0x01, 0xbb, 0x00, 0x04,
+                                      9,    9,  9, 9, 'x', 'y'};
         auto request = parse_request(chunk);
         assert(request.has_value());
         assert(request->host == "10.0.0.1");
         assert(request->port == 443);
         assert(request->initial_data == std::vector<uint8_t>({'x', 'y'}));
     }
-
-    // Domain target, no padding.
     {
-        std::vector<uint8_t> chunk = {0x03, 7,
-                                      'e', 'x', 'a', 'm', 'p', 'l', 'e',
+        std::vector<uint8_t> chunk = {0x03, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
                                       0x00, 0x50, 0x00, 0x00};
         auto request = parse_request(chunk);
         assert(request.has_value());
@@ -96,32 +115,71 @@ int main() {
         assert(request->port == 80);
         assert(request->initial_data.empty());
     }
-
-    // IPv6 target.
     {
         std::vector<uint8_t> chunk = {
-            0x04,
-            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            0x04, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
             0x1f, 0x90, 0x00, 0x00};
         auto request = parse_request(chunk);
         assert(request.has_value());
         assert(request->host == "2001:db8:0:0:0:0:0:1");
         assert(request->port == 8080);
     }
-
-    // Padding beyond MAX_PADDING_SIZE is rejected, as are port 0 and
-    // truncated chunks.
     {
-        std::vector<uint8_t> big_padding = {
-            0x01, 10, 0, 0, 1, 0x00, 0x50,
-            0x03, 0xc5 /* 965 */, 0, 0};
+        std::vector<uint8_t> big_padding = {0x01, 10, 0, 0, 1, 0x00, 0x50, 0x03, 0xc5, 0, 0};
         assert(!parse_request(big_padding).has_value());
-
         std::vector<uint8_t> zero_port = {0x01, 10, 0, 0, 1, 0x00, 0x00, 0x00, 0x00};
         assert(!parse_request(zero_port).has_value());
-
         std::vector<uint8_t> truncated = {0x01, 10, 0};
         assert(!parse_request(truncated).has_value());
+    }
+
+    // SIP022 UDP wire-format roundtrips (AES-128-GCM + EIH, AES-256-GCM, ChaCha20-Poly1305).
+    for (const Method& m : {*m128, *m256, *mchacha}) {
+        std::vector<uint8_t> ukey(m.key_size);
+        std::vector<uint8_t> skey(m.key_size);
+        for (size_t i = 0; i < m.key_size; ++i) {
+            ukey[i] = static_cast<uint8_t>(0x10 + i);
+            skey[i] = static_cast<uint8_t>(0x80 + i);
+        }
+
+        const uint8_t msg[] = {'d', 'n', 's', '-', 'q'};
+        std::vector<uint8_t> wire;
+        assert(seal_udp_client_packet(m, ukey, {}, 0x1122334455667788ULL, 7, 1700000000ULL,
+                                      "dns.example", 53, msg, sizeof(msg), wire));
+        auto c_opened = open_udp_client_packet_direct(m, ukey, wire.data(), wire.size());
+        assert(c_opened.has_value());
+        assert(c_opened->client_session_id == 0x1122334455667788ULL);
+        assert(c_opened->packet_id == 7);
+        assert(c_opened->host == "dns.example" && c_opened->port == 53);
+        assert(c_opened->payload == std::vector<uint8_t>(msg, msg + sizeof(msg)));
+
+        if (m.supports_eih) {
+            std::array<uint8_t, 16> expected_hash{};
+            identity_hash16(ukey.data(), ukey.size(), expected_hash.data());
+            std::vector<uint8_t> eih_wire;
+            assert(seal_udp_client_packet(m, ukey, {skey}, 0x99ULL, 1, 1700000000ULL,
+                                          "1.1.1.1", 53, msg, sizeof(msg), eih_wire));
+            auto eih_opened = open_udp_client_packet_eih(
+                m, skey,
+                [&](const std::array<uint8_t, 16>& h) -> std::optional<std::vector<uint8_t>> {
+                    if (h == expected_hash) return ukey;
+                    return std::nullopt;
+                },
+                eih_wire.data(), eih_wire.size());
+            assert(eih_opened.has_value());
+            assert(eih_opened->second.payload == std::vector<uint8_t>(msg, msg + sizeof(msg)));
+        }
+
+        std::vector<uint8_t> srv_wire;
+        assert(seal_udp_server_packet(m, ukey, 0xaabbccddULL, 3, 1700000001ULL,
+                                      0x1122334455667788ULL, "dns.example", 53, msg, sizeof(msg),
+                                      srv_wire));
+        auto s_opened = open_udp_server_packet(m, ukey, srv_wire.data(), srv_wire.size());
+        assert(s_opened.has_value());
+        assert(s_opened->server_session_id == 0xaabbccddULL);
+        assert(s_opened->client_session_id == 0x1122334455667788ULL);
+        assert(s_opened->packet_id == 3);
+        assert(s_opened->payload == std::vector<uint8_t>(msg, msg + sizeof(msg)));
     }
 
     std::printf("ss2022 crypto tests ok\n");

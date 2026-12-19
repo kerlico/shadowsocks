@@ -134,7 +134,7 @@ public:
         std::vector<uint8_t> subkey(key_.size());
         derive_subkey(key_.data(), key_.size(), reply_salt.data(), reply_salt.size(),
                       subkey.data());
-        AeadCipher down(subkey.data(), subkey.size());
+        down_ = std::make_unique<AeadCipher>(subkey.data(), subkey.size());
 
         std::vector<uint8_t> sealed(1 + 8 + salt_.size() + 2 + 16);
         got = 0;
@@ -144,7 +144,7 @@ public:
             got += static_cast<size_t>(n);
         }
         std::vector<uint8_t> header;
-        if (!down.open(0, sealed.data(), sealed.size(), nullptr, 0, header)) return {};
+        if (!down_->open(0, sealed.data(), sealed.size(), nullptr, 0, header)) return {};
         if (header.size() < 1 + 8 + salt_.size() + 2) return {};
         if (header[0] != 1) return {};
         // request salt must equal our salt
@@ -160,10 +160,58 @@ public:
             got += static_cast<size_t>(n);
         }
         std::vector<uint8_t> chunk;
-        if (!down.open(1, sealed_chunk.data(), sealed_chunk.size(), nullptr, 0, chunk)) {
+        if (!down_->open(1, sealed_chunk.data(), sealed_chunk.size(), nullptr, 0, chunk)) {
             return {};
         }
+        down_counter_ = 2;
         return chunk;
+    }
+
+    bool send_chunk(const std::vector<uint8_t>& payload) {
+        uint8_t len_plain[2] = {uint8_t(payload.size() >> 8), uint8_t(payload.size())};
+        std::vector<uint8_t> slen, sdata;
+        if (!cipher_->seal(up_counter_, len_plain, 2, nullptr, 0, slen)) return false;
+        if (!cipher_->seal(up_counter_ + 1, payload.data(), payload.size(), nullptr, 0, sdata)) {
+            return false;
+        }
+        up_counter_ += 2;
+        std::vector<uint8_t> wire = slen;
+        wire.insert(wire.end(), sdata.begin(), sdata.end());
+        size_t done = 0;
+        while (done < wire.size()) {
+            ssize_t n = ::send(fd_, wire.data() + done, wire.size() - done, 0);
+            if (n <= 0) return false;
+            done += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> read_next_chunk() {
+        uint8_t slen[2 + 16];
+        size_t got = 0;
+        while (got < sizeof(slen)) {
+            ssize_t n = ::recv(fd_, slen + got, sizeof(slen) - got, 0);
+            if (n <= 0) return {};
+            got += static_cast<size_t>(n);
+        }
+        std::vector<uint8_t> lplain;
+        if (!down_->open(down_counter_, slen, sizeof(slen), nullptr, 0, lplain) ||
+            lplain.size() != 2) {
+            return {};
+        }
+        down_counter_ += 1;
+        uint16_t clen = (uint16_t(lplain[0]) << 8) | lplain[1];
+        std::vector<uint8_t> sdata(clen + 16);
+        got = 0;
+        while (got < sdata.size()) {
+            ssize_t n = ::recv(fd_, sdata.data() + got, sdata.size() - got, 0);
+            if (n <= 0) return {};
+            got += static_cast<size_t>(n);
+        }
+        std::vector<uint8_t> out;
+        if (!down_->open(down_counter_, sdata.data(), sdata.size(), nullptr, 0, out)) return {};
+        down_counter_ += 1;
+        return out;
     }
 
 private:
@@ -172,7 +220,9 @@ private:
     Method cipher_kind_{};
     std::vector<uint8_t> salt_;
     std::unique_ptr<AeadCipher> cipher_;
+    std::unique_ptr<AeadCipher> down_;
     uint64_t up_counter_{0};
+    uint64_t down_counter_{0};
 };
 
 uint16_t start_echo() {
@@ -240,6 +290,10 @@ int main() {
                      sizeof reply_timeout);
         auto reply = client.read_reply();
         assert(reply == payload);
+
+        const std::vector<uint8_t> second = {'p', 'o', 'n', 'g', '2'};
+        assert(client.send_chunk(second));
+        assert(client.read_next_chunk() == second);
     }
 
     // A stale timestamp (90s old) is rejected: the connection dies with no

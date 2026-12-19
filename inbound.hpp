@@ -1,19 +1,23 @@
 #pragma once
 
-/// The ss2022 TCP inbound node: listens, performs the SIP022 handshake
-/// (salt + AEAD-2022 header with timestamp check and salt replay filter),
-/// then relays length-prefixed chunks toward the outbound module.
+/// Shadowsocks 2022 (SIP022 AEAD-2022) inbound node (TCP & UDP, IPv4 & IPv6,
+/// single-user & multi-user EIH) and landing client dialer.
 
 #include "../../core/domain.hpp"
+#include "../../dns/dns.hpp"
 #include "../../outbound/outbound.hpp"
 #include "ss2022.hpp"
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <vector>
 
@@ -21,7 +25,7 @@ namespace kerlico {
 
 struct Ss2022Account {
     std::string email;
-    std::string key_hex;  // 2022 keys are hex-encoded raw bytes
+    std::string key_hex;  // base64 or hex raw key (or `iPSK:uPSK` for EIH)
 };
 
 class Ss2022Inbound {
@@ -30,29 +34,58 @@ public:
                   std::string method);
     ~Ss2022Inbound();
 
+    // Optional server iPSK for multi-user Extensible Identity Headers (EIH).
+    bool set_server_key(const std::string& key_text);
+
     bool listen(const std::string& address, uint16_t port);
+    bool listen(const std::string& address, uint16_t port, Transport transport);
+    bool listen_udp(const std::string& address, uint16_t port);
+    uint16_t bound_port() const;
+
     bool add_user(const Ss2022Account& account);
     bool remove_user(const std::string& email);
 
 private:
+    struct UdpState;
+
     void serve();
     void handle_connection(int fd);
-    bool handshake(int fd, Destination& destination, std::vector<uint8_t>& initial_data,
-                   std::unique_ptr<ss2022::AeadCipher>& cipher);
+    void serve_udp();
+    void handle_udp_packet(const uint8_t* data, size_t length, const sockaddr_storage& from,
+                           uint32_t from_len);
 
     std::string tag_;
     Outbound& outbound_;
     Stats& stats_;
     std::string method_;
     ss2022::Method cipher_kind_{};
+
     std::mutex accounts_mutex_;
-    std::map<std::vector<uint8_t>, std::string> accounts_;  // key bytes -> email
+    std::vector<uint8_t> server_key_;
+    std::map<std::vector<uint8_t>, std::string> accounts_;  // user key -> email
+    std::map<std::array<uint8_t, 16>, std::pair<std::vector<uint8_t>, std::string>> by_hash_;
+
     // Salt replay filter: recently seen salts are rejected.
     std::mutex replay_mutex_;
     std::set<std::vector<uint8_t>> seen_salts_;
+
     int listen_fd_{-1};
     std::thread accept_thread_;
+
+    std::shared_ptr<UdpState> udp_state_;
+    std::thread udp_thread_;
+
     std::atomic<bool> stopping_{false};
 };
+
+struct Ss2022LandingConfig {
+    std::string address;
+    uint16_t port{};
+    std::string method;
+    std::string password;  // base64 or hex key (or `iPSK:uPSK` for EIH)
+    std::shared_ptr<DnsResolver> dns;
+};
+
+LandFn make_ss2022_landing(Ss2022LandingConfig config);
 
 }  // namespace kerlico
