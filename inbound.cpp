@@ -916,6 +916,17 @@ Ss2022Inbound::~Ss2022Inbound() {
         }
     }
     if (udp_thread_.joinable()) udp_thread_.join();
+
+    std::unique_lock<std::mutex> lock(conn_mutex_);
+    for (int fd : active_fds_) {
+        ::shutdown(fd, SHUT_RDWR);
+    }
+    conn_cv_.wait(lock, [this] { return active_workers_ == 0; });
+}
+
+void Ss2022Inbound::untrack_fd(int fd) {
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    active_fds_.erase(fd);
 }
 
 void Ss2022Inbound::rebuild_snapshot_locked() {
@@ -1077,15 +1088,36 @@ void Ss2022Inbound::serve() {
             continue;
         }
         set_socket_nosigpipe(fd, /*tcp=*/true);
-        std::thread([this, fd]() { handle_connection(fd); }).detach();
+        {
+            std::lock_guard<std::mutex> lock(conn_mutex_);
+            if (stopping_.load()) {
+                ::close(fd);
+                break;
+            }
+            active_fds_.insert(fd);
+            ++active_workers_;
+        }
+        std::thread([this, fd]() {
+            handle_connection(fd);
+            {
+                std::lock_guard<std::mutex> lock(conn_mutex_);
+                active_fds_.erase(fd);
+                --active_workers_;
+            }
+            conn_cv_.notify_all();
+        }).detach();
     }
 }
 
 void Ss2022Inbound::handle_connection(int fd) {
+    auto close_untracked = [this, fd]() {
+        untrack_fd(fd);
+        ::close(fd);
+    };
     const size_t salt_size = cipher_kind_.salt_size;
     std::vector<uint8_t> salt(salt_size);
     if (!read_exact(fd, salt.data(), salt.size())) {
-        ::close(fd);
+        close_untracked();
         return;
     }
 
@@ -1093,7 +1125,7 @@ void Ss2022Inbound::handle_connection(int fd) {
     constexpr size_t kSealedHeaderLen = kHeaderPlainLen + kAeadTagLen;  // 27 bytes
     uint8_t initial_bytes[kSealedHeaderLen];
     if (!read_exact(fd, initial_bytes, sizeof(initial_bytes))) {
-        ::close(fd);
+        close_untracked();
         return;
     }
 
@@ -1134,7 +1166,7 @@ void Ss2022Inbound::handle_connection(int fd) {
     if (matched_key == nullptr && cipher_kind_.supports_eih && !snap->server_key.empty()) {
         uint8_t tail[16];
         if (!read_exact(fd, tail, sizeof(tail))) {
-            ::close(fd);
+            close_untracked();
             return;
         }
         // `initial_bytes[0..16]` is the EIH block; `initial_bytes[16..27] || tail[0..16]`
@@ -1165,13 +1197,13 @@ void Ss2022Inbound::handle_connection(int fd) {
     }
 
     if (matched_key == nullptr) {
-        ::close(fd);
+        close_untracked();
         return;
     }
 
     auto header = parse_header_start(plain, sizeof(plain));
     if (!header.has_value() || !timestamp_valid(header->timestamp, now_timestamp())) {
-        ::close(fd);
+        close_untracked();
         return;
     }
 
@@ -1179,7 +1211,7 @@ void Ss2022Inbound::handle_connection(int fd) {
     {
         std::lock_guard<std::mutex> lock(replay_mutex_);
         if (!seen_salts_.insert(salt).second) {
-            ::close(fd);
+            close_untracked();
             return;
         }
         if (seen_salts_.size() > 65536) {
@@ -1189,13 +1221,13 @@ void Ss2022Inbound::handle_connection(int fd) {
     }
 
     if (header->length == 0) {
-        ::close(fd);
+        close_untracked();
         return;
     }
     const size_t first_plain_len = header->length;
     std::vector<uint8_t> first_buf(first_plain_len + kAeadTagLen);
     if (!read_exact(fd, first_buf.data(), first_buf.size())) {
-        ::close(fd);
+        close_untracked();
         return;
     }
     {
@@ -1204,19 +1236,19 @@ void Ss2022Inbound::handle_connection(int fd) {
         AeadCipher request_cipher(cipher_kind_.kind, subkey, matched_key->size());
         if (!request_cipher.open_to(1, first_buf.data(), first_buf.size(), nullptr, 0,
                                     first_buf.data())) {
-            ::close(fd);
+            close_untracked();
             return;
         }
     }
     auto request = parse_request(first_buf.data(), first_plain_len);
     if (!request.has_value()) {
-        ::close(fd);
+        close_untracked();
         return;
     }
 
     std::vector<uint8_t> reply_salt(salt_size);
     if (::getentropy(reply_salt.data(), reply_salt.size()) != 0) {
-        ::close(fd);
+        close_untracked();
         return;
     }
 
@@ -1229,6 +1261,7 @@ void Ss2022Inbound::handle_connection(int fd) {
                  Destination{request->host, request->port, Transport::Tcp}, stream};
     std::vector<Rule> no_rules;
     outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default, stats_, std::nullopt);
+    untrack_fd(fd);
 }
 
 void Ss2022Inbound::serve_udp() {
@@ -1391,20 +1424,30 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
             });
             session->targets.emplace(target_key, stream);
 
+            {
+                std::lock_guard<std::mutex> wlock(conn_mutex_);
+                if (stopping_.load() || state->stopping.load()) return;
+                ++active_workers_;
+            }
             Handoff flow{tag_, session->email,
                          Destination{parsed->host, parsed->port, Transport::Udp}, stream};
-            Outbound* outbound_ptr = &outbound_;
-            Stats* stats_ptr = &stats_;
-            std::thread([state, session, outbound_ptr, stats_ptr, flow = std::move(flow),
+            std::thread([this, state, session, flow = std::move(flow),
                          target_key = std::move(target_key)]() mutable {
                 if (!state->stopping.load()) {
                     std::vector<Rule> no_rules;
-                    outbound_ptr->dispatch(std::move(flow), no_rules, OutboundChoice::Default,
-                                           *stats_ptr, std::nullopt);
+                    outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default,
+                                       stats_, std::nullopt);
                 }
-                std::lock_guard<std::mutex> cl(session->mutex);
-                auto erase_it = session->targets.find(target_key);
-                if (erase_it != session->targets.end()) session->targets.erase(erase_it);
+                {
+                    std::lock_guard<std::mutex> cl(session->mutex);
+                    auto erase_it = session->targets.find(target_key);
+                    if (erase_it != session->targets.end()) session->targets.erase(erase_it);
+                }
+                {
+                    std::lock_guard<std::mutex> wlock(conn_mutex_);
+                    --active_workers_;
+                }
+                conn_cv_.notify_all();
             }).detach();
         } else {
             stream = tit->second;

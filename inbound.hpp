@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -55,6 +56,7 @@ private:
     void serve_udp();
     void handle_udp_packet(const uint8_t* data, size_t length, const sockaddr_storage& from,
                            uint32_t from_len, std::vector<uint8_t>& scratch);
+    void untrack_fd(int fd);
 
     std::string tag_;
     Outbound& outbound_;
@@ -77,6 +79,11 @@ private:
 
     std::shared_ptr<UdpState> udp_state_;
     std::thread udp_thread_;
+
+    std::mutex conn_mutex_;
+    std::condition_variable conn_cv_;
+    std::set<int> active_fds_;
+    size_t active_workers_{0};
 
     std::atomic<bool> stopping_{false};
 };
