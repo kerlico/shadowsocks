@@ -262,6 +262,38 @@ int main() {
         assert(filter.check_and_insert(s4, t2));
     }
 
+    // ClassicSaltBloomFilter: capacity-driven 2-generation Ping-Pong Bloom filter
+    // (no 60s time-based eviction, retains previous generation across rotation).
+    {
+        ClassicSaltBloomFilter bloom(/*num_bits=*/4096, /*max_per_gen=*/8);
+        auto make_salt = [](uint32_t id) {
+            std::vector<uint8_t> s(32, 0);
+            s[0] = static_cast<uint8_t>(id & 0xFF);
+            s[1] = static_cast<uint8_t>((id >> 8) & 0xFF);
+            s[2] = static_cast<uint8_t>((id >> 16) & 0xFF);
+            s[3] = 0x5A;
+            return s;
+        };
+        for (uint32_t i = 0; i < 8; ++i) {
+            auto s = make_salt(i);
+            assert(bloom.check_and_insert(s));
+            assert(!bloom.check_and_insert(s));  // immediate replay rejected
+        }
+        // Trigger rotation gen 1 -> prev; all 8 salts from gen 1 MUST remain rejected!
+        for (uint32_t i = 8; i < 16; ++i) {
+            assert(bloom.check_and_insert(make_salt(i)));
+        }
+        for (uint32_t i = 0; i < 16; ++i) {
+            assert(!bloom.check_and_insert(make_salt(i)));
+        }
+        // Second rotation evicts gen 1 (0..7) while keeping gen 2 (8..15).
+        assert(bloom.check_and_insert(make_salt(16)));
+        for (uint32_t i = 8; i < 17; ++i) {
+            assert(!bloom.check_and_insert(make_salt(i)));
+        }
+        assert(bloom.check_and_insert(make_salt(0)));  // gen 1 now expired
+    }
+
     // DualSessionReplay: tracks last 2 server_session_ids so alternating packets
     // across session rotation cannot reset replay windows.
     {

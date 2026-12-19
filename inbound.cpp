@@ -729,16 +729,26 @@ struct ClientUdpSession {
 class Ss2022TcpLandingStream : public InboundStream {
 public:
     Ss2022TcpLandingStream(int fd, Method method, std::vector<uint8_t> user_key,
-                           std::vector<uint8_t> request_salt, const uint8_t* up_subkey)
+                           std::vector<uint8_t> request_salt, const uint8_t* up_subkey,
+                           std::vector<uint8_t> pending_classic_addr = {})
         : fd_(fd),
           method_(method),
           user_key_(std::move(user_key)),
           request_salt_(std::move(request_salt)),
-          tx_buf_(kSteadyTxBufSize) {
+          up_counter_(pending_classic_addr.empty() ? 2 : 0),
+          classic_header_sent_(pending_classic_addr.empty()),
+          classic_header_sent_atomic_(pending_classic_addr.empty()),
+          pending_classic_addr_(std::move(pending_classic_addr)),
+          tx_buf_(32 + kSteadyTxBufSize) {
         up_.emplace(method_.kind, up_subkey, method_.key_size);
     }
 
     ~Ss2022TcpLandingStream() override {
+        {
+            std::lock_guard<std::mutex> lock(tx_mutex_);
+            closing_ = true;
+        }
+        tx_init_cv_.notify_all();
         if (fd_ >= 0) {
             ::shutdown(fd_, SHUT_RDWR);
             ::close(fd_);
@@ -747,6 +757,26 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
+
+        // For Classic SS lazy coalescing: if read() starts before the first write()
+        // (e.g. relay spawns both threads simultaneously, or server-first protocols
+        // like SSH/SMTP/MySQL), wait up to 50ms for a client write() to coalesce
+        // SOCKS5_ADDR || first_payload; if none arrives, flush SOCKS5_ADDR alone so
+        // server-first banners never deadlock.
+        if (!classic_header_sent_atomic_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(tx_mutex_);
+            if (!classic_header_sent_ && !closing_) {
+                tx_init_cv_.wait_for(lock, std::chrono::milliseconds(50),
+                                     [this] { return classic_header_sent_ || closing_; });
+                if (!classic_header_sent_ && !closing_) {
+                    size_t unused = 0;
+                    if (!flush_classic_header_locked(nullptr, 0, unused)) {
+                        throw OpenError(OpenError::Kind::Transport);
+                    }
+                }
+            }
+        }
+
         for (;;) {
             if (read_pos_ < read_len_) {
                 size_t n = std::min(capacity, read_len_ - read_pos_);
@@ -763,6 +793,14 @@ public:
                 bool clean_eof = false;
                 if (!wire_rx_.ensure(fd_, method_.salt_size, clean_eof)) {
                     if (clean_eof) return 0;
+                    throw OpenError(OpenError::Kind::Transport);
+                }
+
+                // Reject reflected request salt (sing-shadowsocks 854fa8ee):
+                // prevents a MITM from echoing our own encrypted request bytes
+                // back as a valid server stream.
+                if (request_salt_.size() == method_.salt_size &&
+                    std::memcmp(wire_rx_.data(), request_salt_.data(), method_.salt_size) == 0) {
                     throw OpenError(OpenError::Kind::Transport);
                 }
 
@@ -904,7 +942,14 @@ public:
 
     size_t write(const uint8_t* data, size_t length) override {
         if (length == 0) return 0;
+        std::unique_lock<std::mutex> lock(tx_mutex_);
         size_t offset = 0;
+        if (!classic_header_sent_) {
+            if (!flush_classic_header_locked(data, length, offset)) {
+                throw OpenError(OpenError::Kind::Transport);
+            }
+            tx_init_cv_.notify_all();
+        }
         while (offset < length) {
             size_t slice_len = std::min(length - offset, kMaxWriteChunk);
             const uint8_t len_plain[2] = {static_cast<uint8_t>(slice_len >> 8),
@@ -925,18 +970,77 @@ public:
     }
 
     void close_write() override {
+        {
+            std::lock_guard<std::mutex> lock(tx_mutex_);
+            if (!classic_header_sent_) {
+                size_t unused = 0;
+                (void)flush_classic_header_locked(nullptr, 0, unused);
+            }
+        }
+        tx_init_cv_.notify_all();
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
     }
 
 private:
+    bool flush_classic_header_locked(const uint8_t* payload, size_t payload_len,
+                                     size_t& payload_consumed) {
+        payload_consumed = 0;
+        const size_t addr_len = pending_classic_addr_.size();
+        const size_t take =
+            (payload != nullptr && payload_len > 0 && addr_len < kMaxWriteChunk)
+                ? std::min(payload_len, kMaxWriteChunk - addr_len)
+                : 0;
+        const size_t chunk0_len = addr_len + take;
+        if (chunk0_len == 0 || chunk0_len > kMaxWriteChunk) return false;
+
+        const uint8_t len_plain[2] = {static_cast<uint8_t>(chunk0_len >> 8),
+                                      static_cast<uint8_t>(chunk0_len & 0xFF)};
+        size_t wpos = 0;
+        std::memcpy(tx_buf_.data(), request_salt_.data(), request_salt_.size());
+        wpos += request_salt_.size();
+
+        if (!up_->seal_to(0, len_plain, 2, nullptr, 0, tx_buf_.data() + wpos)) {
+            return false;
+        }
+        wpos += kSealedLenSize;
+
+        if (take == 0) {
+            if (!up_->seal_to(1, pending_classic_addr_.data(), addr_len, nullptr, 0,
+                              tx_buf_.data() + wpos)) {
+                return false;
+            }
+        } else {
+            std::vector<uint8_t> chunk0_plain(chunk0_len);
+            std::memcpy(chunk0_plain.data(), pending_classic_addr_.data(), addr_len);
+            std::memcpy(chunk0_plain.data() + addr_len, payload, take);
+            if (!up_->seal_to(1, chunk0_plain.data(), chunk0_len, nullptr, 0,
+                              tx_buf_.data() + wpos)) {
+                return false;
+            }
+        }
+        wpos += chunk0_len + kAeadTagLen;
+        up_counter_ = 2;
+        classic_header_sent_ = true;
+        classic_header_sent_atomic_.store(true, std::memory_order_release);
+        pending_classic_addr_.clear();
+        payload_consumed = take;
+        return write_all(fd_, tx_buf_.data(), wpos);
+    }
+
     int fd_;
     Method method_;
     std::vector<uint8_t> user_key_;
     std::vector<uint8_t> request_salt_;
+    std::mutex tx_mutex_;
+    std::condition_variable tx_init_cv_;
     std::optional<AeadCipher> up_;
     std::optional<AeadCipher> down_;
     uint64_t up_counter_{2};
     uint64_t down_counter_{0};
+    bool classic_header_sent_{true};
+    std::atomic<bool> classic_header_sent_atomic_{true};
+    bool closing_{false};
+    std::vector<uint8_t> pending_classic_addr_;
     bool response_header_read_{false};
     std::vector<uint8_t> tx_buf_;
     WireRxBuffer wire_rx_;
@@ -1295,6 +1399,16 @@ bool Ss2022Inbound::add_user(const Ss2022Account& account) {
     identity_hash16(user_key.data(), user_key.size(), uhash.data());
 
     std::lock_guard<std::mutex> lock(accounts_mutex_);
+    // Reject duplicate keys/hashes belonging to a different user instead of
+    // silently overwriting the existing user's identity and corrupting stats.
+    if (auto existing = accounts_.find(user_key);
+        existing != accounts_.end() && existing->second != account.email) {
+        return false;
+    }
+    if (auto existing_hash = by_hash_.find(uhash);
+        existing_hash != by_hash_.end() && existing_hash->second.second != account.email) {
+        return false;
+    }
     if (!id_keys.empty() && server_key_.empty()) {
         server_key_ = id_keys.front();
     }
@@ -1308,6 +1422,10 @@ bool Ss2022Inbound::add_user(const Ss2022Account& account) {
     by_hash_[uhash] = {user_key, account.email};
     rebuild_snapshot_locked();
     return true;
+}
+
+void Ss2022Inbound::set_classic_drain_timeout_ms_for_test(int timeout_ms) {
+    classic_drain_timeout_ms_.store(std::max(50, timeout_ms), std::memory_order_release);
 }
 
 bool Ss2022Inbound::remove_user(const std::string& email) {
@@ -1382,12 +1500,49 @@ void Ss2022Inbound::handle_connection(int fd) {
     const size_t salt_size = cipher_kind_.salt_size;
 
     if (cipher_kind_.is_classic()) {
+        const int classic_timeout_ms = classic_drain_timeout_ms_.load(std::memory_order_acquire);
+        set_socket_timeouts(fd, classic_timeout_ms);
+        const auto classic_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(classic_timeout_ms);
+
+        // Classic Shadowsocks AEAD anti-probing defense (shadowsocks-rust#292, IMC '20):
+        // Never emit an immediate SO_LINGER(0) RST on auth/replay/header failure, which
+        // would leak the exact 34B/50B length-chunk verification boundary. Instead,
+        // silently drain incoming bytes until peer EOF or deadline, then close cleanly.
+        auto drain_and_close = [this, fd, classic_deadline]() {
+            uint8_t sink[2048];
+            while (!stopping_.load(std::memory_order_acquire)) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= classic_deadline) break;
+                int rem_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(classic_deadline - now)
+                        .count());
+                int wait_ms = std::min(rem_ms, 100);
+                if (wait_ms <= 0) wait_ms = 1;
+                pollfd pfd{fd, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, wait_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (pr == 0) continue;
+                ssize_t n = ::recv(fd, sink, sizeof(sink), 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0) break;
+            }
+            untrack_fd(fd);
+            ::close(fd);
+        };
+
         // Classic Shadowsocks AEAD (SIP004) TCP handshake:
         //   [salt (salt_size)] [AEAD(0, BE16(len))] [AEAD(1, SOCKS5_ADDR || initial_data)] ...
         std::vector<uint8_t> init_buf;
         init_buf.reserve(2048);
-        if (!read_into_until(fd, init_buf, salt_size + kSealedLenSize, hs_deadline)) {
-            abort_untracked();
+        if (!read_into_until(fd, init_buf, salt_size + kSealedLenSize, classic_deadline)) {
+            drain_and_close();
             return;
         }
 
@@ -1434,14 +1589,14 @@ void Ss2022Inbound::handle_connection(int fd) {
             (void)try_classic_key(snap->server_key, "ss");
         }
         if (matched_key == nullptr) {
-            abort_untracked();
+            drain_and_close();
             return;
         }
 
         size_t pos = salt_size + kSealedLenSize;
         const size_t chunk0_sealed = static_cast<size_t>(chunk0_len) + kAeadTagLen;
-        if (!read_into_until(fd, init_buf, pos + chunk0_sealed, hs_deadline)) {
-            abort_untracked();
+        if (!read_into_until(fd, init_buf, pos + chunk0_sealed, classic_deadline)) {
+            drain_and_close();
             return;
         }
 
@@ -1449,17 +1604,18 @@ void Ss2022Inbound::handle_connection(int fd) {
         std::vector<uint8_t> plain_buf(chunk0_len);
         if (!request_cipher.open_to(1, init_buf.data() + pos, chunk0_sealed, nullptr, 0,
                                     plain_buf.data())) {
-            abort_untracked();
+            drain_and_close();
             return;
         }
         pos += chunk0_sealed;
         uint64_t up_counter = 2;
 
-        // Post-AEAD salt replay filter (never pollute filter before both counter 0 & 1 verify).
+        // Post-AEAD long-retention Ping-Pong Bloom filter (never pollute filter
+        // before both counter 0 & 1 verify; isolated from UDP traffic).
         {
-            std::lock_guard<std::mutex> lock(replay_mutex_);
-            if (!salt_filter_.check_and_insert(salt)) {
-                abort_untracked();
+            std::lock_guard<std::mutex> lock(tcp_replay_mutex_);
+            if (!classic_tcp_salt_filter_.check_and_insert(salt)) {
+                drain_and_close();
                 return;
             }
         }
@@ -1474,39 +1630,39 @@ void Ss2022Inbound::handle_connection(int fd) {
                 addr_consumed = at;
                 break;
             }
-            // Reject obviously malformed address types immediately.
+            // Reject obviously malformed address types cleanly via silent drain.
             if (!plain_buf.empty()) {
                 uint8_t atyp = plain_buf[0];
                 if (atyp != 0x01 && atyp != 0x03 && atyp != 0x04) {
-                    abort_untracked();
+                    drain_and_close();
                     return;
                 }
                 if (atyp == 0x01 && plain_buf.size() >= 7) {
-                    abort_untracked();
+                    drain_and_close();
                     return;
                 }
                 if (atyp == 0x04 && plain_buf.size() >= 19) {
-                    abort_untracked();
+                    drain_and_close();
                     return;
                 }
                 if (atyp == 0x03 && plain_buf.size() >= 2 &&
                     plain_buf.size() >= static_cast<size_t>(2 + plain_buf[1] + 2)) {
-                    abort_untracked();
+                    drain_and_close();
                     return;
                 }
             }
             if (plain_buf.size() > 512) {
-                abort_untracked();
+                drain_and_close();
                 return;
             }
-            if (!read_into_until(fd, init_buf, pos + kSealedLenSize, hs_deadline)) {
-                abort_untracked();
+            if (!read_into_until(fd, init_buf, pos + kSealedLenSize, classic_deadline)) {
+                drain_and_close();
                 return;
             }
             uint8_t next_len_plain[2];
             if (!request_cipher.open_to(up_counter, init_buf.data() + pos, kSealedLenSize, nullptr,
                                         0, next_len_plain)) {
-                abort_untracked();
+                drain_and_close();
                 return;
             }
             pos += kSealedLenSize;
@@ -1514,19 +1670,19 @@ void Ss2022Inbound::handle_connection(int fd) {
             uint16_t next_len = static_cast<uint16_t>((uint16_t(next_len_plain[0]) << 8) |
                                                       next_len_plain[1]);
             if (next_len == 0 || (next_len & 0xC000u) != 0) {
-                abort_untracked();
+                drain_and_close();
                 return;
             }
             size_t next_sealed = static_cast<size_t>(next_len) + kAeadTagLen;
-            if (!read_into_until(fd, init_buf, pos + next_sealed, hs_deadline)) {
-                abort_untracked();
+            if (!read_into_until(fd, init_buf, pos + next_sealed, classic_deadline)) {
+                drain_and_close();
                 return;
             }
             size_t old_sz = plain_buf.size();
             plain_buf.resize(old_sz + next_len);
             if (!request_cipher.open_to(up_counter, init_buf.data() + pos, next_sealed, nullptr, 0,
                                         plain_buf.data() + old_sz)) {
-                abort_untracked();
+                drain_and_close();
                 return;
             }
             pos += next_sealed;
@@ -1537,8 +1693,15 @@ void Ss2022Inbound::handle_connection(int fd) {
             plain_buf.begin() + static_cast<std::ptrdiff_t>(addr_consumed), plain_buf.end());
 
         std::vector<uint8_t> reply_salt(salt_size);
-        if (::getentropy(reply_salt.data(), reply_salt.size()) != 0) {
-            abort_untracked();
+        for (int tries = 0; tries < 4; ++tries) {
+            if (::getentropy(reply_salt.data(), reply_salt.size()) != 0) {
+                drain_and_close();
+                return;
+            }
+            if (reply_salt != salt) break;
+        }
+        if (reply_salt == salt) {
+            drain_and_close();
             return;
         }
 
@@ -1671,8 +1834,8 @@ void Ss2022Inbound::handle_connection(int fd) {
 
     // Salt replay filter (2-generation sliding window, checked after auth + timestamp).
     {
-        std::lock_guard<std::mutex> lock(replay_mutex_);
-        if (!salt_filter_.check_and_insert(salt)) {
+        std::lock_guard<std::mutex> lock(tcp_replay_mutex_);
+        if (!tcp_salt_filter_.check_and_insert(salt)) {
             abort_untracked();
             return;
         }
@@ -1708,7 +1871,14 @@ void Ss2022Inbound::handle_connection(int fd) {
     }
 
     std::vector<uint8_t> reply_salt(salt_size);
-    if (::getentropy(reply_salt.data(), reply_salt.size()) != 0) {
+    for (int tries = 0; tries < 4; ++tries) {
+        if (::getentropy(reply_salt.data(), reply_salt.size()) != 0) {
+            abort_untracked();
+            return;
+        }
+        if (reply_salt != salt) break;
+    }
+    if (reply_salt == salt) {
         abort_untracked();
         return;
     }
@@ -1812,8 +1982,8 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         }
         {
             std::vector<uint8_t> pkt_salt(data, data + cipher_kind_.salt_size);
-            std::lock_guard<std::mutex> lock(replay_mutex_);
-            if (!salt_filter_.check_and_insert(pkt_salt)) return;
+            std::lock_guard<std::mutex> lock(udp_replay_mutex_);
+            if (!udp_salt_filter_.check_and_insert(pkt_salt)) return;
         }
         UdpClientPacket pkt;
         pkt.client_session_id = hash_sockaddr(from);
@@ -2075,34 +2245,15 @@ LandFn make_ss2022_landing(Ss2022LandingConfig config) {
                     ::close(fd);
                     throw OpenError(OpenError::Kind::Transport);
                 }
-                const uint8_t len_plain[2] = {static_cast<uint8_t>(addr_len >> 8),
-                                              static_cast<uint8_t>(addr_len & 0xFF)};
-                std::vector<uint8_t> wire(request_salt.size() + kSealedLenSize +
-                                          (addr_len + kAeadTagLen));
-                size_t wpos = 0;
-                std::memcpy(wire.data(), request_salt.data(), request_salt.size());
-                wpos += request_salt.size();
-
-                AeadCipher handshake_cipher(method.kind, up_subkey, method.key_size);
-                if (!handshake_cipher.seal_to(0, len_plain, 2, nullptr, 0, wire.data() + wpos)) {
-                    ::close(fd);
-                    throw OpenError(OpenError::Kind::Transport);
-                }
-                wpos += kSealedLenSize;
-                if (!handshake_cipher.seal_to(1, addr_buf, addr_len, nullptr, 0,
-                                              wire.data() + wpos)) {
-                    ::close(fd);
-                    throw OpenError(OpenError::Kind::Transport);
-                }
-                wpos += addr_len + kAeadTagLen;
-                if (!write_all(fd, wire.data(), wpos)) {
-                    ::close(fd);
-                    throw OpenError(OpenError::Kind::Transport);
-                }
+                // Defer sending `[request_salt][AEAD(0, len)][AEAD(1, SOCKS5_ADDR || payload)]`
+                // until the first write() so address + first application payload coalesce
+                // into a single wire packet (eliminating isolated small first-packet DPI
+                // fingerprints), with automatic 50ms fallback flush for server-first protocols.
+                std::vector<uint8_t> pending_addr(addr_buf, addr_buf + addr_len);
                 struct timeval zero_tv{};
                 ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
                 return std::make_shared<Ss2022TcpLandingStream>(
-                    fd, method, ukey, std::move(request_salt), up_subkey);
+                    fd, method, ukey, std::move(request_salt), up_subkey, std::move(pending_addr));
             }
 
             // Build first payload chunk: [SOCKS_ADDR | padding_len(2 BE, 16..64) | padding].

@@ -46,6 +46,9 @@ public:
     bool add_user(const Ss2022Account& account);
     bool remove_user(const std::string& email);
 
+    // Test hook: overrides the Classic SS silent-drain handshake deadline (default 15000ms).
+    void set_classic_drain_timeout_ms_for_test(int timeout_ms);
+
 private:
     struct AccountSnapshot;
     struct UdpState;
@@ -70,9 +73,17 @@ private:
     std::map<std::array<uint8_t, 16>, std::pair<std::vector<uint8_t>, std::string>> by_hash_;
     std::shared_ptr<const AccountSnapshot> account_snapshot_;
 
-    // Salt replay filter: 2-generation sliding time-window (>= 60s retention).
-    std::mutex replay_mutex_;
-    ss2022::SaltReplayFilter salt_filter_;
+    // Independent TCP and UDP replay filters so high-rate UDP traffic cannot
+    // evict TCP salts. Classic SS TCP uses a capacity-driven Ping-Pong Bloom
+    // filter (no 60s time eviction); SIP022 TCP and Classic SS UDP use 60s
+    // 2-generation sliding windows.
+    std::mutex tcp_replay_mutex_;
+    ss2022::SaltReplayFilter tcp_salt_filter_;
+    ss2022::ClassicSaltBloomFilter classic_tcp_salt_filter_;
+    std::mutex udp_replay_mutex_;
+    ss2022::SaltReplayFilter udp_salt_filter_;
+
+    std::atomic<int> classic_drain_timeout_ms_{15'000};
 
     int listen_fd_{-1};
     std::thread accept_thread_;

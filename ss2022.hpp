@@ -348,6 +348,32 @@ private:
     std::set<std::vector<uint8_t>> prev_;
 };
 
+// 2-generation Ping-Pong Bloom filter for Classic Shadowsocks AEAD TCP salts.
+// Classic SS carries no timestamps, so replay protection must be capacity-driven
+// rather than expiring after 60s. Lazy-allocated (0 B until first classic TCP
+// connection); default 2 x 512 KiB bitsets (~1 MiB) retain 131K..262K TCP salts
+// indefinitely with < 1.2e-5 false-positive rate and a random per-instance seed.
+class ClassicSaltBloomFilter {
+public:
+    explicit ClassicSaltBloomFilter(size_t num_bits = 4 * 1024 * 1024,
+                                    size_t max_per_gen = 131072);
+
+    bool check_and_insert(const uint8_t* salt, size_t salt_len);
+    bool check_and_insert(const std::vector<uint8_t>& salt) {
+        return check_and_insert(salt.data(), salt.size());
+    }
+
+private:
+    static constexpr size_t kHashes = 7;
+
+    size_t num_bits_;
+    size_t max_per_gen_;
+    size_t curr_count_{0};
+    std::array<uint8_t, 16> seed_{};
+    std::vector<uint64_t> curr_;
+    std::vector<uint64_t> prev_;
+};
+
 // 64-packet sliding bitmap replay window for SIP022 UDP sessions.
 struct ReplayWindow {
     uint64_t max_id{0};

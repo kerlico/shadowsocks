@@ -1249,4 +1249,61 @@ std::optional<ClassicUdpPacketView> open_classic_udp_packet_view(
     return ClassicUdpPacketView{std::move(host), port, scratch.data() + at, plain_len - at};
 }
 
+ClassicSaltBloomFilter::ClassicSaltBloomFilter(size_t num_bits, size_t max_per_gen)
+    : num_bits_(std::max<size_t>(64, ((num_bits + 63) / 64) * 64)),
+      max_per_gen_(std::max<size_t>(1, max_per_gen)) {
+    if (::getentropy(seed_.data(), seed_.size()) != 0) {
+        // Fallback deterministic non-zero seed if getentropy ever fails.
+        for (size_t i = 0; i < seed_.size(); ++i) seed_[i] = static_cast<uint8_t>(0xA5u ^ i);
+    }
+}
+
+bool ClassicSaltBloomFilter::check_and_insert(const uint8_t* salt, size_t salt_len) {
+    if (salt == nullptr || salt_len == 0) return false;
+
+    const size_t words = num_bits_ / 64;
+    if (curr_.empty()) {
+        curr_.assign(words, 0);
+        prev_.assign(words, 0);
+    }
+
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    blake3_hasher_update(&hasher, seed_.data(), seed_.size());
+    blake3_hasher_update(&hasher, salt, salt_len);
+    uint8_t digest[16];
+    blake3_hasher_finalize(&hasher, digest, sizeof(digest));
+
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    std::memcpy(&h1, digest, 8);
+    std::memcpy(&h2, digest + 8, 8);
+    if (h2 == 0) h2 = 0x9e3779b97f4a7c15ULL;
+
+    size_t positions[kHashes];
+    bool in_curr = true;
+    bool in_prev = true;
+    for (size_t i = 0; i < kHashes; ++i) {
+        size_t bit = static_cast<size_t>((h1 + i * h2) % num_bits_);
+        positions[i] = bit;
+        const size_t word = bit >> 6;
+        const uint64_t mask = 1ULL << (bit & 63u);
+        if ((curr_[word] & mask) == 0) in_curr = false;
+        if ((prev_[word] & mask) == 0) in_prev = false;
+    }
+    if (in_curr || in_prev) return false;
+
+    if (curr_count_ >= max_per_gen_) {
+        std::swap(prev_, curr_);
+        std::fill(curr_.begin(), curr_.end(), 0);
+        curr_count_ = 0;
+    }
+    for (size_t i = 0; i < kHashes; ++i) {
+        const size_t bit = positions[i];
+        curr_[bit >> 6] |= (1ULL << (bit & 63u));
+    }
+    ++curr_count_;
+    return true;
+}
+
 }  // namespace kerlico::ss2022

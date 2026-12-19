@@ -434,21 +434,27 @@ int main() {
     test_cipher_tcp_and_udp("aes-256-gcm", "classic-pass-256", tcp_echo, udp_echo);
     test_cipher_tcp_and_udp("chacha20-ietf-poly1305", "classic-pass-chacha", tcp_echo, udp_echo);
 
-    // Multi-user classic SS AEAD + TCP & UDP salt replay rejection.
+    // Multi-user classic SS AEAD + silent drain + coalescing + reflection + replay isolation.
     {
         Outbound out;
         Stats stats;
         Ss2022Inbound tcp_in("ss-classic-multi-tcp", out, stats, "aes-256-gcm");
+        tcp_in.set_classic_drain_timeout_ms_for_test(250);
         assert(tcp_in.add_user({"alice@ss", "alice-secret-pw"}));
         assert(tcp_in.add_user({"bob@ss", "bob-secret-pw"}));
+        // Duplicate key assigned to a different email MUST be rejected (not clobber alice).
+        assert(!tcp_in.add_user({"charlie@ss", "alice-secret-pw"}));
+        // Re-adding the same email with its own key remains allowed.
+        assert(tcp_in.add_user({"alice@ss", "alice-secret-pw"}));
         assert(tcp_in.listen("127.0.0.1", 0, Transport::Tcp));
+        assert(tcp_in.listen_udp("127.0.0.1", tcp_in.bound_port()));
 
         Ss2022Inbound udp_in("ss-classic-multi-udp", out, stats, "chacha20-ietf-poly1305");
         assert(udp_in.add_user({"alice@ss", "alice-udp-pw"}));
         assert(udp_in.add_user({"bob@ss", "bob-udp-pw"}));
         assert(udp_in.listen_udp("127.0.0.1", 0));
 
-        // Both Alice and Bob authenticate independently on TCP and UDP.
+        // Both Alice and Bob authenticate independently on TCP.
         for (const auto& [pw, msg] : std::vector<std::pair<std::string, std::string>>{
                  {"alice-secret-pw", "hello-alice-classic"},
                  {"bob-secret-pw", "hello-bob-classic"}}) {
@@ -464,19 +470,226 @@ int main() {
         assert(stats.get("user>>>alice@ss>>>traffic>>>uplink") >= 19);
         assert(stats.get("user>>>bob@ss>>>traffic>>>uplink") >= 17);
 
-        // Wrong password is rejected cleanly.
+        // Fix 1: Classic SS auth failure MUST silently drain until deadline (no immediate
+        // SO_LINGER(0) RST oracle at the 34B/50B boundary) and close cleanly on EOF.
+        {
+            int pfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(pfd >= 0);
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons(tcp_in.bound_port());
+            assert(::connect(pfd, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0);
+            uint8_t bad_probe[50];
+            std::memset(bad_probe, 0x42, sizeof(bad_probe));
+            auto t0 = std::chrono::steady_clock::now();
+            assert(::send(pfd, bad_probe, sizeof(bad_probe), 0) == 50);
+            uint8_t rx[16];
+            ssize_t rn = ::recv(pfd, rx, sizeof(rx), 0);
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            ::close(pfd);
+            // Must return clean EOF (0), not ECONNRESET, and must have drained >= 180ms.
+            assert(rn == 0);
+            assert(elapsed_ms >= 180);
+        }
+        // Peer closing write half ends silent drain promptly without waiting full deadline.
         {
             auto bad_dial = make_ss2022_landing(
                 {"127.0.0.1", tcp_in.bound_port(), "aes-256-gcm", "wrong-pw", nullptr});
             auto s = bad_dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
-            bool failed = false;
-            try {
-                uint8_t b[16];
-                if (s->read(b, sizeof(b)) == 0) failed = true;
-            } catch (...) {
-                failed = true;
+            s->close_write();
+            auto t0 = std::chrono::steady_clock::now();
+            uint8_t b[16];
+            assert(s->read(b, sizeof(b)) == 0);
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            assert(elapsed_ms < 200);
+        }
+
+        // Fix 2a: Classic SS landing MUST coalesce SOCKS5_ADDR + first payload into chunk 0
+        // (single first wire packet rather than isolated address-only packet).
+        {
+            int cap_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(cap_lfd >= 0);
+            int yes = 1;
+            ::setsockopt(cap_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in cap_addr{};
+            cap_addr.sin_family = AF_INET;
+            cap_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::bind(cap_lfd, reinterpret_cast<sockaddr*>(&cap_addr), sizeof(cap_addr)) == 0);
+            assert(::listen(cap_lfd, 4) == 0);
+            socklen_t cap_len = sizeof(cap_addr);
+            assert(::getsockname(cap_lfd, reinterpret_cast<sockaddr*>(&cap_addr), &cap_len) == 0);
+            uint16_t cap_port = ntohs(cap_addr.sin_port);
+
+            std::vector<uint8_t> first_wire_pkt;
+            std::thread cap_thread([cap_lfd, &first_wire_pkt]() {
+                int cfd = ::accept(cap_lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    uint8_t buf[2048];
+                    ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (n > 0) first_wire_pkt.assign(buf, buf + n);
+                    ::close(cfd);
+                }
+                ::close(cap_lfd);
+            });
+
+            auto dial = make_ss2022_landing(
+                {"127.0.0.1", cap_port, "aes-256-gcm", "alice-secret-pw", nullptr});
+            auto s = dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            const std::string http_req = "GET /coalesce HTTP/1.1\r\n\r\n";
+            assert(s->write(reinterpret_cast<const uint8_t*>(http_req.data()), http_req.size()) ==
+                   http_req.size());
+            cap_thread.join();
+
+            // Expected single chunk0: salt(32) + sealed_len(18) + addr(7) + payload(26) + tag(16) = 99B.
+            const size_t expected_wire = 32 + 18 + 7 + http_req.size() + 16;
+            assert(first_wire_pkt.size() == expected_wire);
+            auto cm = *ss2022::parse_method("aes-256-gcm");
+            std::vector<uint8_t> key;
+            std::vector<std::vector<uint8_t>> unused;
+            assert(ss2022::parse_password_keys(cm, "alice-secret-pw", key, unused));
+            uint8_t subkey[32];
+            assert(ss2022::derive_classic_subkey(key.data(), key.size(), first_wire_pkt.data(), 32,
+                                                 subkey));
+            ss2022::AeadCipher dec(cm.kind, subkey, key.size());
+            uint8_t len_plain[2];
+            assert(dec.open_to(0, first_wire_pkt.data() + 32, 18, nullptr, 0, len_plain));
+            uint16_t chunk0_len = static_cast<uint16_t>((uint16_t(len_plain[0]) << 8) | len_plain[1]);
+            assert(chunk0_len == 7 + http_req.size());
+        }
+
+        // Fix 2b: Server-first protocol (SSH/SMTP banner) over Classic SS landing MUST NOT deadlock.
+        {
+            int srv_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(srv_lfd >= 0);
+            int yes = 1;
+            ::setsockopt(srv_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in srv_addr{};
+            srv_addr.sin_family = AF_INET;
+            srv_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::bind(srv_lfd, reinterpret_cast<sockaddr*>(&srv_addr), sizeof(srv_addr)) == 0);
+            assert(::listen(srv_lfd, 4) == 0);
+            socklen_t srv_len = sizeof(srv_addr);
+            assert(::getsockname(srv_lfd, reinterpret_cast<sockaddr*>(&srv_addr), &srv_len) == 0);
+            uint16_t srv_port = ntohs(srv_addr.sin_port);
+
+            const std::string banner = "SSH-2.0-KerlicoBanner\r\n";
+            std::thread srv_thread([srv_lfd, banner]() {
+                int cfd = ::accept(srv_lfd, nullptr, nullptr);
+                if (cfd >= 0) {
+                    (void)::send(cfd, banner.data(), banner.size(), 0);
+                    ::close(cfd);
+                }
+                ::close(srv_lfd);
+            });
+
+            auto dial = make_ss2022_landing(
+                {"127.0.0.1", tcp_in.bound_port(), "aes-256-gcm", "alice-secret-pw", nullptr});
+            auto s = dial(Destination{"127.0.0.1", srv_port, Transport::Tcp});
+            std::vector<uint8_t> got(banner.size());
+            read_all_exact(*s, got.data(), got.size());
+            assert(std::string(got.begin(), got.end()) == banner);
+            srv_thread.join();
+        }
+
+        // Fix 3: Classic SS TCP replay rejected, and TCP/UDP replay filters are independent!
+        {
+            auto cm = *ss2022::parse_method("aes-256-gcm");
+            std::vector<uint8_t> key;
+            std::vector<std::vector<uint8_t>> unused;
+            assert(ss2022::parse_password_keys(cm, "alice-secret-pw", key, unused));
+
+            // Construct a deterministic Classic SS TCP request with a fixed salt.
+            std::vector<uint8_t> fixed_salt(32, 0x77);
+            uint8_t subkey[32];
+            assert(ss2022::derive_classic_subkey(key.data(), key.size(), fixed_salt.data(), 32,
+                                                 subkey));
+            ss2022::AeadCipher enc(cm.kind, subkey, key.size());
+            uint8_t addr_buf[ss2022::MAX_ENCODED_SOCKS_ADDR_LEN];
+            size_t alen = ss2022::encode_socks_address_to("127.0.0.1", tcp_echo, addr_buf);
+            const std::string payload = "tcp-replay-payload";
+            std::vector<uint8_t> chunk0(alen + payload.size());
+            std::memcpy(chunk0.data(), addr_buf, alen);
+            std::memcpy(chunk0.data() + alen, payload.data(), payload.size());
+            uint8_t len_p[2] = {static_cast<uint8_t>(chunk0.size() >> 8),
+                                static_cast<uint8_t>(chunk0.size() & 0xFF)};
+            std::vector<uint8_t> tcp_wire(32 + 18 + chunk0.size() + 16);
+            std::memcpy(tcp_wire.data(), fixed_salt.data(), 32);
+            assert(enc.seal_to(0, len_p, 2, nullptr, 0, tcp_wire.data() + 32));
+            assert(enc.seal_to(1, chunk0.data(), chunk0.size(), nullptr, 0, tcp_wire.data() + 50));
+
+            // First, send a valid UDP packet on the SAME inbound using the EXACT SAME salt:
+            // this inserts `fixed_salt` into `udp_salt_filter_` ONLY.
+            {
+                std::vector<uint8_t> udp_wire(32 + chunk0.size() + 16);
+                std::memcpy(udp_wire.data(), fixed_salt.data(), 32);
+                uint8_t uaddr[ss2022::MAX_ENCODED_SOCKS_ADDR_LEN];
+                size_t ualen = ss2022::encode_socks_address_to("127.0.0.1", udp_echo, uaddr);
+                std::vector<uint8_t> uplain(ualen + 4);
+                std::memcpy(uplain.data(), uaddr, ualen);
+                std::memcpy(uplain.data() + ualen, "ping", 4);
+                udp_wire.resize(32 + uplain.size() + 16);
+                assert(enc.seal_to(0, uplain.data(), uplain.size(), nullptr, 0,
+                                   udp_wire.data() + 32));
+                int ufd = ::socket(AF_INET, SOCK_DGRAM, 0);
+                assert(ufd >= 0);
+                struct timeval tv{1, 0};
+                ::setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                sockaddr_in udst{};
+                udst.sin_family = AF_INET;
+                udst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                udst.sin_port = htons(tcp_in.bound_port());
+                assert(::sendto(ufd, udp_wire.data(), udp_wire.size(), 0,
+                                reinterpret_cast<sockaddr*>(&udst), sizeof(udst)) ==
+                       static_cast<ssize_t>(udp_wire.size()));
+                uint8_t urx[256];
+                assert(::recv(ufd, urx, sizeof(urx), 0) > 0);
+                ::close(ufd);
             }
-            assert(failed);
+
+            // Now send the TCP handshake with `fixed_salt`: MUST succeed (independent TCP filter!).
+            auto run_tcp_wire = [&]() -> ssize_t {
+                int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                assert(cfd >= 0);
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                dst.sin_port = htons(tcp_in.bound_port());
+                assert(::connect(cfd, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0);
+                assert(::send(cfd, tcp_wire.data(), tcp_wire.size(), 0) ==
+                       static_cast<ssize_t>(tcp_wire.size()));
+                ::shutdown(cfd, SHUT_WR);
+                uint8_t rbuf[256];
+                ssize_t n = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                ::close(cfd);
+                return n;
+            };
+            assert(run_tcp_wire() > 0);
+            // Replaying the exact same TCP handshake MUST be rejected (0 bytes EOF)!
+            assert(run_tcp_wire() == 0);
+        }
+
+        // Fix 4: Reflection attack (server echoes client's own request_salt + stream back)
+        // MUST be rejected by Ss2022TcpLandingStream for both Classic SS and SIP022!
+        for (const auto& [m_name, m_key] : std::vector<std::pair<std::string, std::string>>{
+                 {"aes-256-gcm", "alice-secret-pw"},
+                 {"2022-blake3-aes-256-gcm", kKey32A_B64}}) {
+            auto dial = make_ss2022_landing({"127.0.0.1", tcp_echo, m_name, m_key, nullptr});
+            auto s = dial(Destination{"127.0.0.1", 80, Transport::Tcp});
+            const uint8_t msg[] = "reflect-me";
+            assert(s->write(msg, sizeof(msg) - 1) == sizeof(msg) - 1);
+            bool rejected = false;
+            try {
+                uint8_t rx[64];
+                (void)s->read(rx, sizeof(rx));
+            } catch (const OpenError&) {
+                rejected = true;
+            }
+            assert(rejected);
         }
 
         // Classic UDP salt replay: replaying the exact same wire packet must be dropped!
