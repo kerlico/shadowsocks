@@ -34,6 +34,8 @@ constexpr size_t kWireRxChunkSize = 32 * 1024;
 constexpr int kLandingTimeoutMs = 10'000;
 constexpr int kHandshakeTimeoutMs = 15'000;
 constexpr int kSteadyIdleTimeoutMs = 300'000;
+constexpr int kSteadyRecvSliceMs = 30'000;
+constexpr int64_t kSteadyIdleTimeoutSec = 300;
 constexpr int64_t kUdpIdleTimeoutSec = 300;
 constexpr int kUdpPollSliceMs = 500;
 constexpr size_t kMaxUdpSessionsPerGen = 16384;
@@ -357,7 +359,9 @@ struct WireRxBuffer {
 
     // Ensures at least `need` unread wire bytes are contiguous at `data()`.
     // Sets `clean_eof = true` iff socket hit EOF at an exact frame boundary (`len - pos == 0`).
-    bool ensure(int fd, size_t need, bool& clean_eof) {
+    bool ensure(int fd, size_t need, bool& clean_eof,
+                std::atomic<int64_t>* last_io_sec = nullptr,
+                int64_t idle_timeout_sec = 0) {
         clean_eof = false;
         size_t avail = len - pos;
         if (avail >= need) return true;
@@ -377,11 +381,20 @@ struct WireRxBuffer {
             ssize_t n = ::recv(fd, buf.data() + len, buf.size() - len, 0);
             if (n < 0) {
                 if (errno == EINTR) continue;
+                if ((errno == EAGAIN || errno == EWOULDBLOCK) && last_io_sec != nullptr &&
+                    idle_timeout_sec > 0 &&
+                    (now_steady_sec() - last_io_sec->load(std::memory_order_relaxed) <
+                     idle_timeout_sec)) {
+                    continue;
+                }
                 return false;
             }
             if (n == 0) {
                 clean_eof = (len == 0);
                 return false;
+            }
+            if (last_io_sec != nullptr) {
+                last_io_sec->store(now_steady_sec(), std::memory_order_relaxed);
             }
             len += static_cast<size_t>(n);
         }
@@ -440,7 +453,8 @@ public:
         }
 
         bool clean_eof = false;
-        if (!wire_rx_.ensure(fd_, kSealedLenSize, clean_eof)) {
+        if (!wire_rx_.ensure(fd_, kSealedLenSize, clean_eof, &last_io_sec_,
+                             kSteadyIdleTimeoutSec)) {
             return 0;
         }
         uint8_t len_plain[2];
@@ -455,7 +469,8 @@ public:
 
         const size_t sealed_chunk_len = static_cast<size_t>(chunk_len) + kAeadTagLen;
         bool chunk_eof = false;
-        if (!wire_rx_.ensure(fd_, sealed_chunk_len, chunk_eof)) {
+        if (!wire_rx_.ensure(fd_, sealed_chunk_len, chunk_eof, &last_io_sec_,
+                             kSteadyIdleTimeoutSec)) {
             return 0;
         }
 
@@ -491,6 +506,7 @@ public:
         while (offset < length) {
             size_t slice_len = std::min(length - offset, kMaxWriteChunk);
             if (!write_record(data + offset, slice_len)) return offset;
+            last_io_sec_.store(now_steady_sec(), std::memory_order_relaxed);
             offset += slice_len;
         }
         return length;
@@ -498,6 +514,10 @@ public:
 
     void close_write() override {
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
+    }
+
+    void abort() override {
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
     }
 
     void report_connect(bool) override {}
@@ -640,6 +660,7 @@ private:
     std::vector<uint8_t> read_buf_;
     size_t read_pos_{0};
     size_t read_len_{0};
+    std::atomic<int64_t> last_io_sec_{now_steady_sec()};
 };
 
 // ------------------------ Server UDP Session & Stream -----------------------
@@ -982,6 +1003,15 @@ public:
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
     }
 
+    void abort() override {
+        {
+            std::lock_guard<std::mutex> lock(tx_mutex_);
+            closing_ = true;
+        }
+        tx_init_cv_.notify_all();
+        if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+    }
+
 private:
     bool flush_classic_header_locked(const uint8_t* payload, size_t payload_len,
                                      size_t& payload_consumed) {
@@ -1048,6 +1078,7 @@ private:
     std::vector<uint8_t> read_buf_;
     size_t read_pos_{0};
     size_t read_len_{0};
+    std::atomic<int64_t> last_io_sec_{now_steady_sec()};
 };
 
 class Ss2022UdpLandingStream : public InboundStream {
@@ -1469,7 +1500,7 @@ void Ss2022Inbound::serve() {
             active_fds_.insert(fd);
             ++active_workers_;
         }
-        std::thread([this, fd]() {
+        spawn_detached_worker([this, fd]() {
             handle_connection(fd);
             {
                 std::lock_guard<std::mutex> lock(conn_mutex_);
@@ -1477,7 +1508,7 @@ void Ss2022Inbound::serve() {
                 --active_workers_;
             }
             conn_cv_.notify_all();
-        }).detach();
+        });
     }
 }
 
@@ -1706,7 +1737,7 @@ void Ss2022Inbound::handle_connection(int fd) {
             return;
         }
 
-        set_socket_timeouts(fd, kSteadyIdleTimeoutMs);
+        set_tcp_socket_timeouts(fd, kSteadyRecvSliceMs, kSteadyIdleTimeoutMs);
 
         const uint8_t* leftover_ptr =
             (init_buf.size() > pos) ? (init_buf.data() + pos) : nullptr;
@@ -1884,8 +1915,8 @@ void Ss2022Inbound::handle_connection(int fd) {
         return;
     }
 
-    // Authenticated: switch from 15s handshake timeout to 300s steady-state idle timeout.
-    set_socket_timeouts(fd, kSteadyIdleTimeoutMs);
+    // Authenticated: switch from 15s handshake timeout to 300s bidirectional steady-state idle timeout.
+    set_tcp_socket_timeouts(fd, kSteadyRecvSliceMs, kSteadyIdleTimeoutMs);
 
     const uint8_t* leftover_ptr =
         (init_buf.size() > first_chunk_end) ? (init_buf.data() + first_chunk_end) : nullptr;
@@ -1911,6 +1942,7 @@ void Ss2022Inbound::serve_udp() {
     uint8_t buffer[65'535];
     std::vector<uint8_t> scratch;
     scratch.reserve(4096);
+    int64_t last_idle_sweep_sec = now_steady_sec();
     while (!stopping_.load() && !state->stopping.load()) {
         int ufd = state->udp_fd;
         if (ufd < 0) break;
@@ -1921,7 +1953,32 @@ void Ss2022Inbound::serve_udp() {
             if (stopping_.load() || state->stopping.load()) break;
             continue;
         }
-        if (pr == 0) continue;
+        if (pr == 0) {
+            const int64_t now_sec = now_steady_sec();
+            if (now_sec - last_idle_sweep_sec >= 15) {
+                last_idle_sweep_sec = now_sec;
+                const auto now_tp = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard<std::mutex> lock(state->sessions_mutex);
+                    if (now_tp >= state->last_rotate &&
+                        (now_tp - state->last_rotate) >= std::chrono::seconds(120)) {
+                        state->sessions_curr.clear();
+                        state->sessions_prev.clear();
+                        state->last_rotate = now_tp;
+                    } else if (now_tp >= state->last_rotate &&
+                               (now_tp - state->last_rotate) >= std::chrono::seconds(60)) {
+                        state->sessions_prev = std::move(state->sessions_curr);
+                        state->sessions_curr.clear();
+                        state->last_rotate = now_tp;
+                    }
+                }
+                if (cipher_kind_.is_classic()) {
+                    std::lock_guard<std::mutex> rlock(udp_replay_mutex_);
+                    udp_salt_filter_.prune_idle(now_tp);
+                }
+            }
+            continue;
+        }
 
         sockaddr_storage from{};
         socklen_t from_len = sizeof(from);
@@ -1982,9 +2039,8 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
             return;
         }
         {
-            std::vector<uint8_t> pkt_salt(data, data + cipher_kind_.salt_size);
             std::lock_guard<std::mutex> lock(udp_replay_mutex_);
-            if (!udp_salt_filter_.check_and_insert(pkt_salt)) return;
+            if (!udp_salt_filter_.check_and_insert(data, cipher_kind_.salt_size)) return;
         }
         UdpClientPacket pkt;
         pkt.client_session_id = hash_sockaddr(from);
@@ -2162,8 +2218,8 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
             }
             Handoff flow{tag_, session->email,
                          Destination{parsed->host, parsed->port, Transport::Udp}, stream};
-            std::thread([this, state, session, flow = std::move(flow),
-                         target_key = std::move(target_key)]() mutable {
+            spawn_detached_worker([this, state, session, flow = std::move(flow),
+                                   target_key = std::move(target_key)]() mutable {
                 if (!state->stopping.load()) {
                     std::vector<Rule> no_rules;
                     outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default,
@@ -2179,7 +2235,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                     --active_workers_;
                 }
                 conn_cv_.notify_all();
-            }).detach();
+            });
         } else {
             stream = tit->second;
         }

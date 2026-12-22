@@ -311,6 +311,7 @@ std::optional<UdpServerPacketView> open_udp_server_packet_view(
 
 // 2-generation sliding time-window salt filter: retains salts for at least one
 // full rotation window (>= 60s) and never mass-wipes recently seen salts.
+// Stores salts inline (<= 64 bytes) so tree nodes perform zero inner heap allocations.
 class SaltReplayFilter {
 public:
     explicit SaltReplayFilter(
@@ -320,9 +321,23 @@ public:
           rotate_interval_(rotate_interval),
           last_rotate_(std::chrono::steady_clock::now()) {}
 
-    bool check_and_insert(
-        const std::vector<uint8_t>& salt,
+    void prune_idle(
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+        if (now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_ * 2) {
+            curr_.clear();
+            prev_.clear();
+            last_rotate_ = now;
+        } else if (now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_) {
+            prev_ = std::move(curr_);
+            curr_.clear();
+            last_rotate_ = now;
+        }
+    }
+
+    bool check_and_insert(
+        const uint8_t* data, size_t len,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+        if (data == nullptr || len == 0 || len > kMaxInlineSalt) return false;
         if (now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_ * 2) {
             curr_.clear();
             prev_.clear();
@@ -333,19 +348,40 @@ public:
             curr_.clear();
             last_rotate_ = now;
         }
-        if (curr_.find(salt) != curr_.end() || prev_.find(salt) != prev_.end()) {
+        SaltKey key;
+        key.len = static_cast<uint8_t>(len);
+        std::memcpy(key.bytes.data(), data, len);
+        if (curr_.find(key) != curr_.end() || prev_.find(key) != prev_.end()) {
             return false;
         }
-        curr_.insert(salt);
+        curr_.insert(key);
         return true;
     }
 
+    bool check_and_insert(
+        const std::vector<uint8_t>& salt,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+        return check_and_insert(salt.data(), salt.size(), now);
+    }
+
 private:
+    static constexpr size_t kMaxInlineSalt = 64;
+
+    struct SaltKey {
+        std::array<uint8_t, kMaxInlineSalt> bytes{};
+        uint8_t len{0};
+
+        bool operator<(const SaltKey& o) const noexcept {
+            if (len != o.len) return len < o.len;
+            return std::memcmp(bytes.data(), o.bytes.data(), len) < 0;
+        }
+    };
+
     size_t max_per_gen_;
     std::chrono::seconds rotate_interval_;
     std::chrono::steady_clock::time_point last_rotate_;
-    std::set<std::vector<uint8_t>> curr_;
-    std::set<std::vector<uint8_t>> prev_;
+    std::set<SaltKey> curr_;
+    std::set<SaltKey> prev_;
 };
 
 // 2-generation Ping-Pong Bloom filter for Classic Shadowsocks AEAD TCP salts.
