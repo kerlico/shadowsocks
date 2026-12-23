@@ -265,14 +265,15 @@ void test_cipher_tcp_and_udp(const std::string& method, const std::string& key_b
     uint16_t udp_port = udp_in.bound_port();
     assert(udp_port != 0);
 
-    // TCP: multi-chunk (> 40 KB) + domain ATYP=0x03 preservation + partial read buffering.
+    // Cross the SIP022 65535-byte boundary and classic AEAD's 16383-byte
+    // boundary. A small follow-up write checks the next pair of counters.
     {
         auto dial_tcp =
             make_ss2022_landing(Ss2022LandingConfig{"127.0.0.1", tcp_port, method, key_b64, nullptr});
         auto stream = dial_tcp(Destination{"target.ss2022.test", tcp_echo, Transport::Tcp});
         assert(stream != nullptr);
 
-        std::vector<uint8_t> big(42'000);
+        std::vector<uint8_t> big(65535 + 1);
         for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<uint8_t>((i * 131 + 7) & 0xFF);
 
         assert(stream->write(big.data(), big.size()) == big.size());
@@ -294,6 +295,32 @@ void test_cipher_tcp_and_udp(const std::string& method, const std::string& key_b
             direct_got += n;
         }
         assert(std::memcmp(direct_buf, follow, flen) == 0);
+    }
+
+    // A memory landing supplies one exact write, independent of TCP
+    // segmentation at the origin. Each large read opens one response chunk.
+    {
+        outbound.add_landing_endpoint({"bulk", [](const Destination&) {
+            return std::make_shared<OneShotUserStream>(std::string(65536, 'b'));
+        }});
+        NodeRoute route;
+        route.default_choice = OutboundChoice::Landing;
+        route.landing_policy = "bulk";
+        outbound.set_node_route("ss-tcp-" + method, route);
+        auto dial = make_ss2022_landing({"127.0.0.1", tcp_port, method, key_b64, nullptr});
+        auto stream = dial(Destination{"target.ss2022.test", tcp_echo, Transport::Tcp});
+        const uint8_t request = 1;
+        assert(stream && stream->write(&request, 1) == 1);
+        const size_t limit = ss2022::parse_method(method)->is_classic() ? 0x3FFF : 0xFFFF;
+        std::string received(65536, '\0');
+        for (size_t pos = 0; pos < received.size();) {
+            const size_t n = stream->read(reinterpret_cast<uint8_t*>(received.data()) + pos,
+                                          received.size() - pos);
+            assert(n == std::min(limit, received.size() - pos));
+            pos += n;
+        }
+        assert(received == std::string(65536, 'b'));
+        stream->close_write();
     }
 
     // UDP: multiple datagrams on the same session.

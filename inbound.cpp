@@ -1,4 +1,5 @@
 #include "inbound.hpp"
+#include "../../core/fast_containers.hpp"
 #include "../../core/socket_tune.hpp"
 
 #include <arpa/inet.h>
@@ -24,13 +25,16 @@ using namespace ss2022;
 
 namespace {
 
-constexpr size_t kMaxWriteChunk = 0x3FFF;
+constexpr size_t kClassicMaxChunk = 0x3FFF;
 constexpr size_t kAeadTagLen = 16;
 constexpr size_t kSealedLenSize = 2 + kAeadTagLen;
-constexpr size_t kSteadyTxBufSize = kSealedLenSize + kMaxWriteChunk + kAeadTagLen;
-constexpr size_t kServerTxBufSize =
-    32 + (1 + 8 + 32 + 2 + kAeadTagLen) + kMaxWriteChunk + kAeadTagLen;
-constexpr size_t kWireRxChunkSize = 32 * 1024;
+constexpr size_t kMaxResponseOverhead = 32 + (1 + 8 + 32 + 2 + kAeadTagLen) + kAeadTagLen;
+
+// SIP022 uses all 16 length bits. Only classic AEAD reserves the top two.
+size_t max_chunk(const Method& method) noexcept {
+    return method.is_classic() ? kClassicMaxChunk : 0xFFFF;
+}
+
 constexpr int kLandingTimeoutMs = 10'000;
 constexpr int kHandshakeTimeoutMs = 15'000;
 constexpr int kSteadyIdleTimeoutMs = 300'000;
@@ -271,21 +275,21 @@ bool timestamp_valid(uint64_t stamp, uint64_t now) {
                        : (stamp - now <= TIMESTAMP_MAX_DIFF);
 }
 
-// Reusable 32 KiB socket read buffer that amortizes small frame headers + chunks
-// into single large `::recv` syscalls with zero per-frame allocations.
+// Room for a full frame, including the salt and first response header.
 struct WireRxBuffer {
-    std::vector<uint8_t> buf;
+    AlignedRawBuf buf;
     size_t pos{0};
     size_t len{0};
 
-    WireRxBuffer() : buf(kWireRxChunkSize) {}
+    explicit WireRxBuffer(const Method& method)
+        : buf(method.is_classic() ? 32 * 1024 : max_chunk(method) + kMaxResponseOverhead) {}
 
     const uint8_t* data() const { return buf.data() + pos; }
     size_t avail() const { return len - pos; }
 
     void seed(const uint8_t* src, size_t n) {
         if (src == nullptr || n == 0) return;
-        if (n > buf.size()) buf.resize(n);
+        buf.ensure_capacity(n);
         std::memcpy(buf.data(), src, n);
         pos = 0;
         len = n;
@@ -299,6 +303,15 @@ struct WireRxBuffer {
         }
     }
 
+    // Append in place unless this frame would straddle the end of the slab.
+    void prepare(size_t need) {
+        if (need <= buf.capacity() - pos) return;
+        len -= pos;
+        if (len > 0) std::memmove(buf.data(), buf.data() + pos, len);
+        pos = 0;
+        buf.ensure_capacity(need, len);
+    }
+
     // Ensures at least `need` unread wire bytes are contiguous at `data()` within
     // `deadline`. On timeout, preserves any already-received bytes untouched and
     // sets `timed_out = true`.
@@ -306,21 +319,10 @@ struct WireRxBuffer {
                       bool& clean_eof, bool& timed_out) {
         clean_eof = false;
         timed_out = false;
-        size_t av = len - pos;
-        if (av >= need) return true;
+        if (avail() >= need) return true;
+        prepare(need);
 
-        if (pos > 0) {
-            if (av > 0) {
-                std::memmove(buf.data(), buf.data() + pos, av);
-            }
-            pos = 0;
-            len = av;
-        }
-        if (need > buf.size()) {
-            buf.resize(need);
-        }
-
-        while (len < need) {
+        while (avail() < need) {
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
                 timed_out = true;
@@ -339,7 +341,7 @@ struct WireRxBuffer {
                 timed_out = true;
                 return false;
             }
-            ssize_t n = ::recv(fd, buf.data() + len, buf.size() - len, 0);
+            ssize_t n = ::recv(fd, buf.data() + len, buf.capacity() - len, 0);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -349,7 +351,7 @@ struct WireRxBuffer {
                 return false;
             }
             if (n == 0) {
-                clean_eof = (len == 0);
+                clean_eof = (avail() == 0);
                 return false;
             }
             len += static_cast<size_t>(n);
@@ -363,22 +365,11 @@ struct WireRxBuffer {
                 std::atomic<int64_t>* last_io_sec = nullptr,
                 int64_t idle_timeout_sec = 0) {
         clean_eof = false;
-        size_t avail = len - pos;
-        if (avail >= need) return true;
+        if (avail() >= need) return true;
+        prepare(need);
 
-        if (pos > 0) {
-            if (avail > 0) {
-                std::memmove(buf.data(), buf.data() + pos, avail);
-            }
-            pos = 0;
-            len = avail;
-        }
-        if (need > buf.size()) {
-            buf.resize(need);
-        }
-
-        while (len < need) {
-            ssize_t n = ::recv(fd, buf.data() + len, buf.size() - len, 0);
+        while (avail() < need) {
+            ssize_t n = ::recv(fd, buf.data() + len, buf.capacity() - len, 0);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if ((errno == EAGAIN || errno == EWOULDBLOCK) && last_io_sec != nullptr &&
@@ -390,7 +381,7 @@ struct WireRxBuffer {
                 return false;
             }
             if (n == 0) {
-                clean_eof = (len == 0);
+                clean_eof = (avail() == 0);
                 return false;
             }
             if (last_io_sec != nullptr) {
@@ -417,7 +408,8 @@ public:
           request_salt_(std::move(request_salt)),
           reply_salt_(std::move(reply_salt)),
           up_counter_(initial_up_counter),
-          tx_buf_(kServerTxBufSize),
+          tx_buf_(max_chunk(method) + kMaxResponseOverhead),
+          wire_rx_(method),
           read_buf_(std::move(initial_data)),
           read_len_(read_buf_.size()) {
         if (wire_leftover != nullptr && wire_leftover_len > 0) {
@@ -504,7 +496,7 @@ public:
         if (length == 0) return 0;
         size_t offset = 0;
         while (offset < length) {
-            size_t slice_len = std::min(length - offset, kMaxWriteChunk);
+            size_t slice_len = std::min(length - offset, max_chunk(method_));
             if (!write_record(data + offset, slice_len)) return offset;
             last_io_sec_.store(now_steady_sec(), std::memory_order_relaxed);
             offset += slice_len;
@@ -655,7 +647,7 @@ private:
     uint64_t up_counter_{2};  // 0 = request header, 1 = first chunk already decrypted
     uint64_t down_counter_{0};
     bool header_sent_{false};
-    std::vector<uint8_t> tx_buf_;
+    AlignedRawBuf tx_buf_;
     WireRxBuffer wire_rx_;
     std::vector<uint8_t> read_buf_;
     size_t read_pos_{0};
@@ -761,7 +753,8 @@ public:
           classic_header_sent_(pending_classic_addr.empty()),
           classic_header_sent_atomic_(pending_classic_addr.empty()),
           pending_classic_addr_(std::move(pending_classic_addr)),
-          tx_buf_(32 + kSteadyTxBufSize) {
+          tx_buf_(32 + kSealedLenSize + max_chunk(method) + kAeadTagLen),
+          wire_rx_(method) {
         up_.emplace(method_.kind, up_subkey, method_.key_size);
     }
 
@@ -973,7 +966,7 @@ public:
             tx_init_cv_.notify_all();
         }
         while (offset < length) {
-            size_t slice_len = std::min(length - offset, kMaxWriteChunk);
+            size_t slice_len = std::min(length - offset, max_chunk(method_));
             const uint8_t len_plain[2] = {static_cast<uint8_t>(slice_len >> 8),
                                           static_cast<uint8_t>(slice_len & 0xFF)};
             if (!up_->seal_to(up_counter_, len_plain, 2, nullptr, 0, tx_buf_.data()) ||
@@ -1018,11 +1011,11 @@ private:
         payload_consumed = 0;
         const size_t addr_len = pending_classic_addr_.size();
         const size_t take =
-            (payload != nullptr && payload_len > 0 && addr_len < kMaxWriteChunk)
-                ? std::min(payload_len, kMaxWriteChunk - addr_len)
+            (payload != nullptr && payload_len > 0 && addr_len < kClassicMaxChunk)
+                ? std::min(payload_len, kClassicMaxChunk - addr_len)
                 : 0;
         const size_t chunk0_len = addr_len + take;
-        if (chunk0_len == 0 || chunk0_len > kMaxWriteChunk) return false;
+        if (chunk0_len == 0 || chunk0_len > kClassicMaxChunk) return false;
 
         const uint8_t len_plain[2] = {static_cast<uint8_t>(chunk0_len >> 8),
                                       static_cast<uint8_t>(chunk0_len & 0xFF)};
@@ -1073,7 +1066,7 @@ private:
     bool closing_{false};
     std::vector<uint8_t> pending_classic_addr_;
     bool response_header_read_{false};
-    std::vector<uint8_t> tx_buf_;
+    AlignedRawBuf tx_buf_;
     WireRxBuffer wire_rx_;
     std::vector<uint8_t> read_buf_;
     size_t read_pos_{0};
@@ -2298,7 +2291,7 @@ LandFn make_ss2022_landing(Ss2022LandingConfig config) {
                 uint8_t addr_buf[MAX_ENCODED_SOCKS_ADDR_LEN];
                 size_t addr_len =
                     encode_socks_address_to(destination.host, destination.port, addr_buf);
-                if (addr_len == 0 || addr_len > kMaxWriteChunk) {
+                if (addr_len == 0 || addr_len > kClassicMaxChunk) {
                     ::close(fd);
                     throw OpenError(OpenError::Kind::Transport);
                 }
