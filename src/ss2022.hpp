@@ -33,6 +33,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -137,6 +138,10 @@ public:
                  const uint8_t* additional, size_t additional_length,
                  uint8_t* out) const;
 
+    // Seal two disjoint inputs as one record, with a contiguous output and tag.
+    bool seal_pair_to(uint64_t counter, const uint8_t* prefix, size_t prefix_len,
+                      const uint8_t* payload, size_t payload_len, uint8_t* out) const;
+
     bool seal_nonce_to(const uint8_t* nonce, size_t nonce_len, const uint8_t* plaintext,
                        size_t length, uint8_t* out) const;
     bool open_nonce_to(const uint8_t* nonce, size_t nonce_len, const uint8_t* ciphertext,
@@ -216,6 +221,16 @@ struct UdpClientPacket {
     std::vector<uint8_t> payload;
 };
 
+// The payload borrows the caller's scratch buffer until its next use.
+struct UdpClientPacketView {
+    uint64_t client_session_id{};
+    uint64_t packet_id{};
+    uint64_t timestamp{};
+    std::string host;
+    uint16_t port{};
+    std::span<const uint8_t> payload;
+};
+
 struct UdpServerPacket {
     uint64_t server_session_id{};
     uint64_t packet_id{};
@@ -286,11 +301,11 @@ bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t
                                  const uint8_t* payload, size_t payload_len,
                                  std::vector<uint8_t>& out);
 
-std::optional<UdpClientPacket> open_udp_client_packet_direct_fast(
+std::optional<UdpClientPacketView> open_udp_client_packet_direct_fast(
     const Method& method, const std::vector<uint8_t>& key, const XChaChaCipher* xchacha,
     const uint8_t* data, size_t length, std::vector<uint8_t>& scratch);
 
-std::optional<std::pair<std::array<uint8_t, 16>, UdpClientPacket>> open_udp_client_packet_eih_fast(
+std::optional<std::pair<std::array<uint8_t, 16>, UdpClientPacketView>> open_udp_client_packet_eih_fast(
     const Method& method, const std::vector<uint8_t>& server_key,
     const std::function<const std::vector<uint8_t>*(const std::array<uint8_t, 16>&)>&
         lookup_user_key,

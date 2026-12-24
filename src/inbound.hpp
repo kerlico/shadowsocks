@@ -4,6 +4,7 @@
 /// single-user & multi-user EIH) and landing client dialer.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 #include "ss2022.hpp"
@@ -49,6 +50,9 @@ public:
     // Test hook: overrides the Classic SS silent-drain handshake deadline (default 15000ms).
     void set_classic_drain_timeout_ms_for_test(int timeout_ms);
 
+    // Set before listening to inject listener and worker start failures.
+    void set_thread_start_hook_for_test(void (*hook)()) { before_thread_start_ = hook; }
+
 private:
     struct AccountSnapshot;
     struct UdpState;
@@ -60,6 +64,8 @@ private:
     void handle_udp_packet(const uint8_t* data, size_t length, const sockaddr_storage& from,
                            uint32_t from_len, std::vector<uint8_t>& scratch);
     void untrack_fd(int fd);
+    template <typename Fn>
+    bool start_worker(int fd, Fn&& task);
 
     std::string tag_;
     Outbound& outbound_;
@@ -85,7 +91,9 @@ private:
 
     std::atomic<int> classic_drain_timeout_ms_{15'000};
 
-    int listen_fd_{-1};
+    void (*before_thread_start_)(){nullptr};
+    StopPipe stop_;
+    std::atomic<int> listen_fd_{-1};
     std::thread accept_thread_;
 
     std::shared_ptr<UdpState> udp_state_;

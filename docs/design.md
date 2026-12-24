@@ -56,9 +56,15 @@ flowchart TB
 
 ## 4. Wire format
 
-TCP: per-direction random salt, then chunks `[encrypted length BE u16][len tag][encrypted payload][payload tag]`. The first payload starts with `[salt-derived-subkey AEAD over][unix time BE u64][length u16][ATYP target][initial data]`. Timestamps outside the window are dropped.
+Each TCP direction starts with a random salt. The classic first chunk contains the target address and optional payload. SIP022 uses an authenticated first header (type, timestamp, length, plus the request salt in the response) and an authenticated first body. A client body begins with the target, padding length and padding. Later records carry an authenticated big-endian length followed by an authenticated payload, with a 16-byte tag for each. The classic payload limit is 16,383 bytes and the SIP022 limit is 65,535 bytes.
 
-UDP: `[salt][AEAD over[timestamp][length][ATYP target][payload]]`, with session identity derived from `(source address, salt)`; EIH prepends `[PSK id u8][encrypted identity]` per user when a server key is set.
+| UDP method | Datagram |
+|---|---|
+| Classic | Random salt, then the authenticated target address and payload |
+| SIP022 AES | Encrypted 16-byte session and packet IDs, optional client identity headers, then an authenticated body |
+| SIP022 ChaCha | 24-byte nonce, then authenticated session and packet IDs and body |
+
+The SIP022 body carries the direction, timestamp, client session ID in replies, padding length, padding, address and payload.
 
 ## 5. Handshake and session lifecycle
 
@@ -95,7 +101,22 @@ stateDiagram-v2
 
 ## 6. Data plane
 
-The TCP inbound decrypts in place in the receive buffer and hands the flow to `kerlico-outbound`; multi-chunk streams avoid copies on the request path (see [optimization.md §2](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md)). UDP keeps per-session state with sticky outbound choice (`architecture.md` §4.3). A classic-mode TCP session that never authenticates is drained with a timeout instead of holding resources.
+```mermaid
+flowchart LR
+    RX["Wire slab"] --> AUTH["Open authenticated payload"]
+    AUTH -->|Fits| DEST["Caller buffer"]
+    AUTH -->|Short read| PIN["In-place plaintext and tag"]
+    PIN -->|Drain before refill| DEST
+    ADDR["Classic target address"] --> SEAL["BoringSSL sealv"]
+    DATA["First payload"] --> SEAL
+    SEAL --> TX["Contiguous wire slab"]
+```
+
+Both TCP directions open whole records directly into the caller's buffer when it fits. A short read keeps the authenticated remainder in the receive slab. Reads and sniffing drain it before a refill can move the bytes. The classic landing seals its target address and first payload as one record without assembling a temporary plaintext. A dedicated mutex serializes the first record with the 50 ms address-only fallback. The reader can drain replies after that record even when a large write blocks. Failed classic handshakes drain until EOF or the handshake deadline.
+
+UDP decoding returns a view into receiver scratch. The inbound checks authentication, timestamp and replay as applicable before handing the payload to a target. Under the target mutex, a waiting SDK reader receives one datagram directly. Further arrivals own their queued bytes before scratch is reused, with the existing limits of 256 packets and 256 KiB per target. The internal lookup key ends in a two-byte port. SIP022 AES header processing retains one BoringSSL key schedule per direction per thread and clears it on key change or thread exit. Classic packets still derive independent subkeys from fresh salts.
+
+Both listeners poll the same SDK `StopPipe`. On teardown, signalling the pipe wakes both threads even if the platform cannot shut down a listening socket. The TCP listener is nonblocking and accepted streams use blocking I/O. The listener closes after the accept thread exits. UDP closes after the receiver and reply workers exit. Workers signal completion under the lifetime mutex. A failed listener launch releases its socket and preserves the other listener, if present. A failed worker launch drops only the accepted socket or newly registered UDP target.
 
 ## 7. Configuration
 
@@ -118,7 +139,7 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Replay protection: timestamp window on the first chunk, per-salt session identity on UDP, and a classic-salt bloom filter on TCP. Failures drop silently — no distinguishable error replies.
+- Replay protection: timestamp window on the first chunk, a per-session packet window on SIP022 UDP, a separate salt filter on classic UDP, and a classic-salt bloom filter on TCP. Failures drop silently — no distinguishable error replies.
 - `ss2022` nodes refuse classic methods at startup rather than silently downgrading.
 - Keys and `serverKey` never appear in logs, the API or error messages.
 
@@ -126,10 +147,18 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `ss2022` | method parsing, subkey / identity-subkey derivation, AEAD roundtrip with the official nonce, key decoding (hex / base64 / `iPSK:uPSK`), TCP header parsing, UDP codecs (AES-GCM, EIH, XChaCha20) |
+| `ss2022` | method parsing, subkey / identity-subkey derivation, AEAD roundtrip with the official nonce, key decoding (hex / base64 / `iPSK:uPSK`), TCP header parsing, UDP scratch views, key changes, tampering, EIH, XChaCha20, classic split-record equivalence |
 | `ss2022_inbound` | end-to-end with a hand-rolled SIP022 client: relay through an echo, stale timestamp and bad key rejected |
-| `ss2022_landing` | inbound ↔ landing over all 3 SIP022 ciphers, TCP multi-chunk and partial reads, domain ATYP preservation, UDP, multi-user EIH, IPv6, multi-landing failover |
+| `ss2022_landing` | inbound ↔ landing over all six methods, TCP partial reads across half-close, domain ATYP preservation, burst UDP delivery, multi-user EIH, IPv6, multi-landing failover |
+| `ss2022_shutdown` | concurrent incomplete handshakes, TCP and UDP shutdown, listener and worker launch failures, descriptor recovery |
 
 ## 10. Performance
 
-See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md): §1.1 subkey factoring (invariant caching), §2.2 in-place decrypt + `writev`, and §7.3 for the verification discipline and measured-baseline method.
+The table compares ordinary C++ `operator new` calls across the entire process against `33db23e` on macOS 26.5.1 arm64, Apple Clang 21, Release. A single AES-128-GCM landing sent 1,000 sequential 1,200-byte UDP requests through the matching inbound to an IPv4 loopback echo after 16 warmups. The driver checked each reply and slept 150 µs before the next request.
+
+| Method | Calls before / after | Requested bytes before / after |
+|---|---:|---:|
+| Classic | 4,002 / 2,000 | 1,412,096 / 192,000 |
+| SIP022 | 1,002 / 0 | 1,204,096 / 0 |
+
+This workload usually finds a waiting reader. Bursts can still allocate queue storage. The two classic replay filters each allocate a salt entry for every round trip. A separate 4 KiB short-read test with increasing record sizes eliminated the transient plaintext allocations on both TCP peers. Paced CPU measurements varied with the scheduling interval, so these counts imply no general throughput gain. See [optimization.md §7.3](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared verification procedure.

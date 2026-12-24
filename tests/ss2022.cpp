@@ -70,6 +70,17 @@ int main() {
             assert(parse_password_keys(cm, "classic-test-pw!", mkey, unused_id));
             assert(mkey.size() == cm.key_size && unused_id.empty());
 
+            // A split at the IPv4 address boundary must not change the wire bytes.
+            AeadCipher cipher(cm.kind, mkey.data(), mkey.size());
+            for (size_t n : {7u, 8u, 23u, 16383u}) {
+                std::vector<uint8_t> plain(n, 0x53), expected(n + 16), actual(n + 16);
+                plain[6] = 1;
+                assert(cipher.seal_to(n, plain.data(), n, nullptr, 0, expected.data()));
+                assert(cipher.seal_pair_to(n, plain.data(), 7, plain.data() + 7, n - 7,
+                                           actual.data()));
+                assert(actual == expected);
+            }
+
             const uint8_t msg[] = "classic-ss-udp-ok";
             std::vector<uint8_t> wire, scratch;
             assert(seal_classic_udp_packet(cm, mkey, "example.com", 5353, msg, sizeof(msg) - 1,
@@ -316,6 +327,19 @@ int main() {
         assert(!replay.accept(sess_c, 1));
     }
 
+    // Preserve the textual spelling used by routing keys, including the
+    // longest IPv6 literal and uncompressed groups with leading zeroes.
+    for (const char* text : {"0.9.100.255", "255.255.255.255", "0:0:0:0:0:0:0:1",
+                             "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}) {
+        std::vector<uint8_t> addr;
+        assert(encode_socks_address(text, 65535, addr));
+        size_t offset = 0;
+        std::string decoded;
+        uint16_t port = 0;
+        assert(decode_socks_address(addr.data(), addr.size(), offset, decoded, port));
+        assert(decoded == text && port == 65535 && offset == addr.size());
+    }
+
     // SIP022 UDP wire-format roundtrips (AES-128-GCM + EIH, AES-256-GCM, ChaCha20-Poly1305).
     for (const Method& m : {*m128, *m256, *mchacha}) {
         std::vector<uint8_t> ukey(m.key_size);
@@ -334,6 +358,22 @@ int main() {
         assert(c_opened->client_session_id == 0x1122334455667788ULL);
         assert(c_opened->packet_id == 7);
         assert(c_opened->host == "dns.example" && c_opened->port == 53);
+        assert(c_opened->payload == std::vector<uint8_t>(msg, msg + sizeof(msg)));
+
+        std::vector<uint8_t> scratch;
+        auto view = open_udp_client_packet_direct_fast(m, ukey, nullptr, wire.data(), wire.size(),
+                                                       scratch);
+        assert(view && view->payload.size() == sizeof(msg));
+        assert(view->payload.data() == scratch.data() + scratch.size() - sizeof(msg));
+        assert(std::memcmp(view->payload.data(), msg, sizeof(msg)) == 0);
+        // Rotate a same-sized key and then return to the original schedule.
+        assert(!open_udp_client_packet_direct_fast(m, skey, nullptr, wire.data(), wire.size(),
+                                                    scratch));
+        assert(open_udp_client_packet_direct_fast(m, ukey, nullptr, wire.data(), wire.size(),
+                                                   scratch));
+        wire.back() ^= 1;
+        assert(!open_udp_client_packet_direct_fast(m, ukey, nullptr, wire.data(), wire.size(),
+                                                    scratch));
         assert(c_opened->payload == std::vector<uint8_t>(msg, msg + sizeof(msg)));
 
         if (m.supports_eih) {

@@ -6,7 +6,6 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -280,6 +279,7 @@ struct WireRxBuffer {
     AlignedRawBuf buf;
     size_t pos{0};
     size_t len{0};
+    size_t pending_plain{0};
 
     explicit WireRxBuffer(const Method& method)
         : buf(method.is_classic() ? 32 * 1024 : max_chunk(method) + kMaxResponseOverhead) {}
@@ -301,6 +301,29 @@ struct WireRxBuffer {
             pos = 0;
             len = 0;
         }
+    }
+
+    // A short read pins the authenticated plaintext and its trailing tag in
+    // the wire slab. Drain it before any further receive or compaction.
+    size_t drain(uint8_t* dst, size_t capacity) {
+        const size_t n = std::min(pending_plain, capacity);
+        std::memcpy(dst, data(), n);
+        pending_plain -= n;
+        consume(n + (pending_plain == 0 ? kAeadTagLen : 0));
+        return n;
+    }
+
+    size_t open_payload(const AeadCipher& cipher, uint64_t counter, size_t length,
+                        uint8_t* dst, size_t capacity) {
+        const size_t sealed = length + kAeadTagLen;
+        uint8_t* out = capacity >= length ? dst : buf.data() + pos;
+        if (!cipher.open_to(counter, data(), sealed, nullptr, 0, out)) return 0;
+        if (capacity >= length) {
+            consume(sealed);
+            return length;
+        }
+        pending_plain = length;
+        return drain(dst, capacity);
     }
 
     // Append in place unless this frame would straddle the end of the slab.
@@ -410,8 +433,7 @@ public:
           up_counter_(initial_up_counter),
           tx_buf_(max_chunk(method) + kMaxResponseOverhead),
           wire_rx_(method),
-          read_buf_(std::move(initial_data)),
-          read_len_(read_buf_.size()) {
+          initial_data_(std::move(initial_data)) {
         if (wire_leftover != nullptr && wire_leftover_len > 0) {
             wire_rx_.seed(wire_leftover, wire_leftover_len);
         }
@@ -433,16 +455,14 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
-        if (read_pos_ < read_len_) {
-            size_t n = std::min(capacity, read_len_ - read_pos_);
-            std::memcpy(buffer, read_buf_.data() + read_pos_, n);
-            read_pos_ += n;
-            if (read_pos_ == read_len_) {
-                read_pos_ = 0;
-                read_len_ = 0;
-            }
+        if (initial_pos_ < initial_data_.size()) {
+            const size_t n = std::min(capacity, initial_data_.size() - initial_pos_);
+            std::memcpy(buffer, initial_data_.data() + initial_pos_, n);
+            initial_pos_ += n;
+            if (initial_pos_ == initial_data_.size()) std::vector<uint8_t>().swap(initial_data_);
             return n;
         }
+        if (wire_rx_.pending_plain) return wire_rx_.drain(buffer, capacity);
 
         bool clean_eof = false;
         if (!wire_rx_.ensure(fd_, kSealedLenSize, clean_eof, &last_io_sec_,
@@ -466,30 +486,9 @@ public:
             return 0;
         }
 
-        // Fast path: decrypt directly into caller's buffer with zero extra memcpy or allocation.
-        if (capacity >= chunk_len) {
-            if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0, buffer)) {
-                return 0;
-            }
-            wire_rx_.consume(sealed_chunk_len);
-            up_counter_ += 1;
-            return chunk_len;
-        }
-
-        if (read_buf_.size() < chunk_len) {
-            read_buf_.resize(chunk_len);
-        }
-        if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                          read_buf_.data())) {
-            return 0;
-        }
-        wire_rx_.consume(sealed_chunk_len);
-        up_counter_ += 1;
-
-        std::memcpy(buffer, read_buf_.data(), capacity);
-        read_pos_ = capacity;
-        read_len_ = chunk_len;
-        return capacity;
+        const size_t n = wire_rx_.open_payload(*up_, up_counter_, chunk_len, buffer, capacity);
+        if (n) ++up_counter_;
+        return n;
     }
 
     size_t write(const uint8_t* data, size_t length) override {
@@ -516,7 +515,7 @@ public:
 
     int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
         if (capacity == 0) return 0;
-        if (read_pos_ < read_len_) {
+        if (initial_pos_ < initial_data_.size() || wire_rx_.pending_plain) {
             return static_cast<int64_t>(read(buffer, capacity));
         }
 
@@ -549,29 +548,9 @@ public:
         wire_rx_.consume(kSealedLenSize);
         up_counter_ += 1;
 
-        if (capacity >= chunk_len) {
-            if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0, buffer)) {
-                return 0;
-            }
-            wire_rx_.consume(sealed_chunk_len);
-            up_counter_ += 1;
-            return static_cast<int64_t>(chunk_len);
-        }
-
-        if (read_buf_.size() < chunk_len) {
-            read_buf_.resize(chunk_len);
-        }
-        if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                          read_buf_.data())) {
-            return 0;
-        }
-        wire_rx_.consume(sealed_chunk_len);
-        up_counter_ += 1;
-
-        std::memcpy(buffer, read_buf_.data(), capacity);
-        read_pos_ = capacity;
-        read_len_ = chunk_len;
-        return static_cast<int64_t>(capacity);
+        const size_t n = wire_rx_.open_payload(*up_, up_counter_, chunk_len, buffer, capacity);
+        if (n) ++up_counter_;
+        return static_cast<int64_t>(n);
     }
 
 private:
@@ -649,9 +628,8 @@ private:
     bool header_sent_{false};
     AlignedRawBuf tx_buf_;
     WireRxBuffer wire_rx_;
-    std::vector<uint8_t> read_buf_;
-    size_t read_pos_{0};
-    size_t read_len_{0};
+    std::vector<uint8_t> initial_data_;
+    size_t initial_pos_{0};
     std::atomic<int64_t> last_io_sec_{now_steady_sec()};
 };
 
@@ -663,8 +641,20 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait_for(lock, std::chrono::seconds(60),
-                        [&] { return !pending_.empty() || closed_; });
+        if (!capacity) return 0;
+        if (pending_.empty() && !closed_) {
+            // One SDK reader per target. The lock pins its destination until
+            // delivery, timeout or close. A following packet must queue.
+            waiting_ = {buffer, capacity};
+            ready_.wait_for(lock, std::chrono::seconds(60),
+                            [&] { return delivered_.has_value() || closed_; });
+            waiting_ = {};
+            if (delivered_) {
+                const size_t n = *delivered_;
+                delivered_.reset();
+                return n;
+            }
+        }
         if (pending_.empty()) return 0;
         auto pkt = std::move(pending_.front());
         pending_.pop_front();
@@ -683,7 +673,7 @@ public:
         return length;
     }
 
-    void push(std::vector<uint8_t> payload) {
+    void push(std::span<const uint8_t> payload) {
         if (payload.size() > kMaxUdpQueueBytes) return;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -691,10 +681,16 @@ public:
                 queued_bytes_ + payload.size() > kMaxUdpQueueBytes) {
                 return;
             }
-            queued_bytes_ += payload.size();
-            pending_.push_back(std::move(payload));
+            if (waiting_.data() && !delivered_) {
+                const size_t n = std::min(waiting_.size(), payload.size());
+                if (n) std::memcpy(waiting_.data(), payload.data(), n);
+                delivered_ = n;
+            } else {
+                pending_.emplace_back(payload.begin(), payload.end());
+                queued_bytes_ += payload.size();
+            }
         }
-        ready_.notify_one();
+        ready_.notify_all();
     }
 
     void close_input() {
@@ -718,6 +714,8 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> pending_;
+    std::span<uint8_t> waiting_;
+    std::optional<size_t> delivered_;
     size_t queued_bytes_{0};
     bool closed_{false};
     std::function<void(const uint8_t*, size_t)> on_reply_;
@@ -751,7 +749,6 @@ public:
           request_salt_(std::move(request_salt)),
           up_counter_(pending_classic_addr.empty() ? 2 : 0),
           classic_header_sent_(pending_classic_addr.empty()),
-          classic_header_sent_atomic_(pending_classic_addr.empty()),
           pending_classic_addr_(std::move(pending_classic_addr)),
           tx_buf_(32 + kSealedLenSize + max_chunk(method) + kAeadTagLen),
           wire_rx_(method) {
@@ -759,15 +756,8 @@ public:
     }
 
     ~Ss2022TcpLandingStream() override {
-        {
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            closing_ = true;
-        }
-        tx_init_cv_.notify_all();
-        if (fd_ >= 0) {
-            ::shutdown(fd_, SHUT_RDWR);
-            ::close(fd_);
-        }
+        abort();
+        if (fd_ >= 0) ::close(fd_);
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -778,8 +768,8 @@ public:
         // like SSH/SMTP/MySQL), wait up to 50ms for a client write() to coalesce
         // SOCKS5_ADDR || first_payload; if none arrives, flush SOCKS5_ADDR alone so
         // server-first banners never deadlock.
-        if (!classic_header_sent_atomic_.load(std::memory_order_acquire)) {
-            std::unique_lock<std::mutex> lock(tx_mutex_);
+        if (!classic_header_sent_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(header_mutex_);
             if (!classic_header_sent_ && !closing_) {
                 tx_init_cv_.wait_for(lock, std::chrono::milliseconds(50),
                                      [this] { return classic_header_sent_ || closing_; });
@@ -790,19 +780,11 @@ public:
                     }
                 }
             }
+            if (closing_) return 0;
         }
 
         for (;;) {
-            if (read_pos_ < read_len_) {
-                size_t n = std::min(capacity, read_len_ - read_pos_);
-                std::memcpy(buffer, read_buf_.data() + read_pos_, n);
-                read_pos_ += n;
-                if (read_pos_ == read_len_) {
-                    read_pos_ = 0;
-                    read_len_ = 0;
-                }
-                return n;
-            }
+            if (wire_rx_.pending_plain) return wire_rx_.drain(buffer, capacity);
 
             if (!response_header_read_) {
                 bool clean_eof = false;
@@ -879,26 +861,9 @@ public:
                     continue;
                 }
 
-                if (capacity >= first_len) {
-                    if (!down_->open_to(1, wire_rx_.data(), sealed_first_len, nullptr, 0, buffer)) {
-                        throw OpenError(OpenError::Kind::Transport);
-                    }
-                    wire_rx_.consume(sealed_first_len);
-                    return first_len;
-                }
-
-                if (read_buf_.size() < first_len) {
-                    read_buf_.resize(first_len);
-                }
-                if (!down_->open_to(1, wire_rx_.data(), sealed_first_len, nullptr, 0,
-                                    read_buf_.data())) {
-                    throw OpenError(OpenError::Kind::Transport);
-                }
-                wire_rx_.consume(sealed_first_len);
-                std::memcpy(buffer, read_buf_.data(), capacity);
-                read_pos_ = capacity;
-                read_len_ = first_len;
-                return capacity;
+                const size_t n = wire_rx_.open_payload(*down_, 1, first_len, buffer, capacity);
+                if (!n) throw OpenError(OpenError::Kind::Transport);
+                return n;
             }
 
             bool clean_eof = false;
@@ -927,31 +892,10 @@ public:
                 throw OpenError(OpenError::Kind::Transport);
             }
 
-            // Fast path: decrypt directly into caller's buffer with zero extra memcpy or alloc.
-            if (capacity >= chunk_len) {
-                if (!down_->open_to(down_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                                    buffer)) {
-                    throw OpenError(OpenError::Kind::Transport);
-                }
-                wire_rx_.consume(sealed_chunk_len);
-                down_counter_ += 1;
-                return chunk_len;
-            }
-
-            if (read_buf_.size() < chunk_len) {
-                read_buf_.resize(chunk_len);
-            }
-            if (!down_->open_to(down_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                                read_buf_.data())) {
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            wire_rx_.consume(sealed_chunk_len);
-            down_counter_ += 1;
-
-            std::memcpy(buffer, read_buf_.data(), capacity);
-            read_pos_ = capacity;
-            read_len_ = chunk_len;
-            return capacity;
+            const size_t n = wire_rx_.open_payload(*down_, down_counter_, chunk_len, buffer, capacity);
+            if (!n) throw OpenError(OpenError::Kind::Transport);
+            ++down_counter_;
+            return n;
         }
     }
 
@@ -959,11 +903,12 @@ public:
         if (length == 0) return 0;
         std::unique_lock<std::mutex> lock(tx_mutex_);
         size_t offset = 0;
-        if (!classic_header_sent_) {
-            if (!flush_classic_header_locked(data, length, offset)) {
+        if (!classic_header_sent_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> init(header_mutex_);
+            if (closing_ || (!classic_header_sent_ &&
+                             !flush_classic_header_locked(data, length, offset))) {
                 throw OpenError(OpenError::Kind::Transport);
             }
-            tx_init_cv_.notify_all();
         }
         while (offset < length) {
             size_t slice_len = std::min(length - offset, max_chunk(method_));
@@ -987,27 +932,35 @@ public:
     void close_write() override {
         {
             std::lock_guard<std::mutex> lock(tx_mutex_);
-            if (!classic_header_sent_) {
+            std::lock_guard<std::mutex> init(header_mutex_);
+            if (!classic_header_sent_ && !closing_) {
                 size_t unused = 0;
                 (void)flush_classic_header_locked(nullptr, 0, unused);
             }
         }
-        tx_init_cv_.notify_all();
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
     }
 
     void abort() override {
-        {
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            closing_ = true;
-        }
-        tx_init_cv_.notify_all();
         if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+        std::lock_guard<std::mutex> init(header_mutex_);
+        closing_ = true;
+        tx_init_cv_.notify_all();
     }
 
 private:
     bool flush_classic_header_locked(const uint8_t* payload, size_t payload_len,
                                      size_t& payload_consumed) {
+        // Only the first record needs this mutex. A waiting reader must be
+        // able to drain replies while the rest of a large write blocks.
+        const bool sent = send_classic_header(payload, payload_len, payload_consumed);
+        if (sent) classic_header_sent_.store(true, std::memory_order_release);
+        else closing_ = true;
+        tx_init_cv_.notify_all();
+        return sent;
+    }
+
+    bool send_classic_header(const uint8_t* payload, size_t payload_len, size_t& payload_consumed) {
         payload_consumed = 0;
         const size_t addr_len = pending_classic_addr_.size();
         const size_t take =
@@ -1028,24 +981,12 @@ private:
         }
         wpos += kSealedLenSize;
 
-        if (take == 0) {
-            if (!up_->seal_to(1, pending_classic_addr_.data(), addr_len, nullptr, 0,
-                              tx_buf_.data() + wpos)) {
-                return false;
-            }
-        } else {
-            std::vector<uint8_t> chunk0_plain(chunk0_len);
-            std::memcpy(chunk0_plain.data(), pending_classic_addr_.data(), addr_len);
-            std::memcpy(chunk0_plain.data() + addr_len, payload, take);
-            if (!up_->seal_to(1, chunk0_plain.data(), chunk0_len, nullptr, 0,
-                              tx_buf_.data() + wpos)) {
-                return false;
-            }
+        if (!up_->seal_pair_to(1, pending_classic_addr_.data(), addr_len, payload, take,
+                               tx_buf_.data() + wpos)) {
+            return false;
         }
         wpos += chunk0_len + kAeadTagLen;
         up_counter_ = 2;
-        classic_header_sent_ = true;
-        classic_header_sent_atomic_.store(true, std::memory_order_release);
         pending_classic_addr_.clear();
         payload_consumed = take;
         return write_all(fd_, tx_buf_.data(), wpos);
@@ -1056,21 +997,19 @@ private:
     std::vector<uint8_t> user_key_;
     std::vector<uint8_t> request_salt_;
     std::mutex tx_mutex_;
+    std::mutex header_mutex_;
     std::condition_variable tx_init_cv_;
     std::optional<AeadCipher> up_;
     std::optional<AeadCipher> down_;
     uint64_t up_counter_{2};
     uint64_t down_counter_{0};
-    bool classic_header_sent_{true};
-    std::atomic<bool> classic_header_sent_atomic_{true};
+    std::atomic<bool> classic_header_sent_{true};
     bool closing_{false};
     std::vector<uint8_t> pending_classic_addr_;
     bool response_header_read_{false};
     AlignedRawBuf tx_buf_;
     WireRxBuffer wire_rx_;
-    std::vector<uint8_t> read_buf_;
-    size_t read_pos_{0};
-    size_t read_len_{0};
+
     std::atomic<int64_t> last_io_sec_{now_steady_sec()};
 };
 
@@ -1136,8 +1075,7 @@ public:
                 auto parsed = open_classic_udp_packet_view(
                     method_, user_key_, raw, static_cast<size_t>(n), rx_scratch_);
                 if (!parsed.has_value()) continue;
-                std::vector<uint8_t> salt_vec(raw, raw + method_.salt_size);
-                if (!classic_salt_replay_.check_and_insert(salt_vec)) continue;
+                if (!classic_salt_replay_.check_and_insert(raw, method_.salt_size)) continue;
                 last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
                 size_t copy_len = std::min(capacity, parsed->payload_len);
                 if (copy_len > 0) {
@@ -1260,46 +1198,43 @@ Ss2022Inbound::Ss2022Inbound(std::string tag, Outbound& outbound, Stats& stats,
 
 Ss2022Inbound::~Ss2022Inbound() {
     stopping_.store(true);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
-    if (accept_thread_.joinable()) accept_thread_.join();
-
+    stop_.signal();
+    const int listener = listen_fd_.load();
+    if (listener >= 0) ::shutdown(listener, SHUT_RDWR);
     if (udp_state_) {
         udp_state_->stopping.store(true);
-        {
-            std::lock_guard<std::mutex> lock(udp_state_->sessions_mutex);
-            auto close_map = [](auto& smap) {
-                for (auto& [skey, sess] : smap) {
-                    (void)skey;
-                    if (!sess) continue;
-                    std::lock_guard<std::mutex> slock(sess->mutex);
-                    for (auto& [tkey, stream] : sess->targets) {
-                        (void)tkey;
-                        if (stream) stream->close_input();
-                    }
-                    sess->targets.clear();
-                }
-                smap.clear();
-            };
-            close_map(udp_state_->sessions_curr);
-            close_map(udp_state_->sessions_prev);
-        }
-        if (udp_state_->udp_fd >= 0) {
-            ::shutdown(udp_state_->udp_fd, SHUT_RDWR);
-            ::close(udp_state_->udp_fd);
-            udp_state_->udp_fd = -1;
-        }
+        if (udp_state_->udp_fd >= 0) ::shutdown(udp_state_->udp_fd, SHUT_RDWR);
     }
+    // Keep descriptors reserved until their last possible users have exited.
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (listener >= 0) ::close(listener);
     if (udp_thread_.joinable()) udp_thread_.join();
+    stop_.reset();
+    if (udp_state_) {
+        std::lock_guard<std::mutex> lock(udp_state_->sessions_mutex);
+        auto close_map = [](auto& smap) {
+            for (auto& [skey, sess] : smap) {
+                (void)skey;
+                if (!sess) continue;
+                std::lock_guard<std::mutex> slock(sess->mutex);
+                for (auto& [tkey, stream] : sess->targets) {
+                    (void)tkey;
+                    if (stream) stream->close_input();
+                }
+                sess->targets.clear();
+            }
+            smap.clear();
+        };
+        close_map(udp_state_->sessions_curr);
+        close_map(udp_state_->sessions_prev);
+    }
 
     std::unique_lock<std::mutex> lock(conn_mutex_);
     for (int fd : active_fds_) {
         ::shutdown(fd, SHUT_RDWR);
     }
     conn_cv_.wait(lock, [this] { return active_workers_ == 0; });
+    if (udp_state_ && udp_state_->udp_fd >= 0) ::close(udp_state_->udp_fd);
 }
 
 void Ss2022Inbound::untrack_fd(int fd) {
@@ -1360,48 +1295,41 @@ bool Ss2022Inbound::listen(const std::string& address, uint16_t port, Transport 
     int family = 0;
     if (!parse_ip_sockaddr(address, port, ss, ss_len, family)) return false;
 
-    if (transport == Transport::Tcp) {
-        if (listen_fd_ >= 0) return false;
-        int fd = ::socket(family, SOCK_STREAM, 0);
-        if (fd < 0) return false;
-        int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        if (family == AF_INET6) {
-            if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) {
-                ::close(fd);
-                return false;
-            }
-        }
-        if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
-            ::listen(fd, 64) < 0) {
-            ::close(fd);
-            return false;
-        }
-        listen_fd_ = fd;
-        accept_thread_ = std::thread([this]() { serve(); });
-        return true;
-    }
-
-    // Transport::Udp
-    if (udp_state_ && udp_state_->udp_fd >= 0) return false;
-    int fd = ::socket(family, SOCK_DGRAM, 0);
+    const bool tcp = transport == Transport::Tcp;
+    if (tcp ? listen_fd_ >= 0 : udp_state_ != nullptr) return false;
+    // Allocate before opening any descriptors. Only a successful thread
+    // launch transfers ownership of the socket to this inbound.
+    auto state = tcp ? nullptr : std::make_shared<UdpState>();
+    const int fd = ::socket(family, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
     if (fd < 0) return false;
-    set_socket_nosigpipe(fd, /*tcp=*/false);
+    if (!tcp) set_socket_nosigpipe(fd, /*tcp=*/false);
     int yes = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    if (family == AF_INET6) {
-        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) {
-            ::close(fd);
-            return false;
-        }
-    }
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0) {
+    if ((family == AF_INET6 &&
+         ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) ||
+        ::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
+        (tcp && (::listen(fd, 64) < 0 || !prepare_listener(fd))) || !stop_.open()) {
         ::close(fd);
         return false;
     }
-    udp_state_ = std::make_shared<UdpState>();
-    udp_state_->udp_fd = fd;
-    udp_thread_ = std::thread([this]() { serve_udp(); });
+    try {
+        if (tcp) {
+            listen_fd_ = fd;
+            if (before_thread_start_) before_thread_start_();
+            accept_thread_ = std::thread([this] { serve(); });
+        } else {
+            state->udp_fd = fd;
+            udp_state_ = std::move(state);
+            if (before_thread_start_) before_thread_start_();
+            udp_thread_ = std::thread([this] { serve_udp(); });
+        }
+    } catch (...) {
+        if (tcp) listen_fd_ = -1;
+        else udp_state_.reset();
+        ::close(fd);
+        if (!accept_thread_.joinable() && !udp_thread_.joinable()) stop_.reset();
+        return false;
+    }
     return true;
 }
 
@@ -1476,32 +1404,38 @@ bool Ss2022Inbound::remove_user(const std::string& email) {
     return removed;
 }
 
-void Ss2022Inbound::serve() {
-    while (!stopping_.load()) {
-        int fd = ::accept(listen_fd_, nullptr, nullptr);
-        if (fd < 0) {
-            if (stopping_.load()) break;
-            continue;
-        }
-        set_socket_nosigpipe(fd, /*tcp=*/true);
-        {
-            std::lock_guard<std::mutex> lock(conn_mutex_);
-            if (stopping_.load()) {
-                ::close(fd);
-                break;
-            }
-            active_fds_.insert(fd);
-            ++active_workers_;
-        }
-        spawn_detached_worker([this, fd]() {
-            handle_connection(fd);
-            {
-                std::lock_guard<std::mutex> lock(conn_mutex_);
-                active_fds_.erase(fd);
-                --active_workers_;
-            }
+template <typename Fn>
+bool Ss2022Inbound::start_worker(int fd, Fn&& task) {
+    // Registration and launch are one transaction. A worker cannot retire
+    // under conn_mutex_ before the count has been published.
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    if (stopping_.load()) return false;
+    try {
+        if (fd >= 0) active_fds_.insert(fd);
+        if (before_thread_start_) before_thread_start_();
+        spawn_detached_worker([this, task = std::forward<Fn>(task)]() mutable {
+            task();
+            // TCP untracks before close. A new connection may already own
+            // the same fd number by the time the task returns.
+            std::lock_guard<std::mutex> done(conn_mutex_);
+            --active_workers_;
             conn_cv_.notify_all();
         });
+    } catch (...) {
+        if (fd >= 0) active_fds_.erase(fd);
+        return false;
+    }
+    ++active_workers_;
+    return true;
+}
+
+void Ss2022Inbound::serve() {
+    const int listener = listen_fd_.load();
+    while (!stopping_.load()) {
+        int fd = accept_client(listener, stop_);
+        if (fd < 0) break;
+        set_socket_nosigpipe(fd, /*tcp=*/true);
+        if (!start_worker(fd, [this, fd] { handle_connection(fd); })) ::close(fd);
     }
 }
 
@@ -1939,8 +1873,10 @@ void Ss2022Inbound::serve_udp() {
     while (!stopping_.load() && !state->stopping.load()) {
         int ufd = state->udp_fd;
         if (ufd < 0) break;
-        pollfd pfd{ufd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 200);
+        // A transient UDP POLLERR still needs recvfrom to consume the error.
+        pollfd fds[] = {{ufd, POLLIN, 0}, {stop_.fd(), POLLIN, 0}};
+        int pr = ::poll(fds, 2, 200);
+        if (pr > 0 && (fds[1].revents || stopping_.load())) break;
         if (pr < 0) {
             if (errno == EINTR) continue;
             if (stopping_.load() || state->stopping.load()) break;
@@ -1975,7 +1911,7 @@ void Ss2022Inbound::serve_udp() {
 
         sockaddr_storage from{};
         socklen_t from_len = sizeof(from);
-        ssize_t n = ::recvfrom(ufd, buffer, sizeof(buffer), 0,
+        ssize_t n = ::recvfrom(ufd, buffer, sizeof(buffer), MSG_DONTWAIT,
                                reinterpret_cast<sockaddr*>(&from), &from_len);
         if (n <= 0) {
             if (stopping_.load() || state->stopping.load()) break;
@@ -1998,7 +1934,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         snap = account_snapshot_;
     }
 
-    std::optional<UdpClientPacket> parsed;
+    std::optional<UdpClientPacketView> parsed;
     const std::vector<uint8_t>* matched_key = nullptr;
     std::array<uint8_t, 16> matched_user_hash{};
     std::shared_ptr<const XChaChaCipher> matched_xchacha;
@@ -2035,13 +1971,13 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
             std::lock_guard<std::mutex> lock(udp_replay_mutex_);
             if (!udp_salt_filter_.check_and_insert(data, cipher_kind_.salt_size)) return;
         }
-        UdpClientPacket pkt;
+        UdpClientPacketView pkt;
         pkt.client_session_id = hash_sockaddr(from);
         pkt.packet_id = 0;
         pkt.timestamp = now_timestamp();
         pkt.host = std::move(classic_pkt->host);
         pkt.port = classic_pkt->port;
-        pkt.payload.assign(classic_pkt->payload, classic_pkt->payload + classic_pkt->payload_len);
+        pkt.payload = {classic_pkt->payload, classic_pkt->payload_len};
         parsed = std::move(pkt);
     }
 
@@ -2143,14 +2079,13 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         }
     }
 
-    char target_key_buf[272];
-    std::memcpy(target_key_buf, parsed->host.data(), parsed->host.size());
-    int suffix_len = std::snprintf(target_key_buf + parsed->host.size(),
-                                   sizeof(target_key_buf) - parsed->host.size(), "|%u",
-                                   static_cast<unsigned>(parsed->port));
-    if (suffix_len <= 0) return;
-    std::string_view target_key_sv(target_key_buf,
-                                   parsed->host.size() + static_cast<size_t>(suffix_len));
+    // Fixed-width network-order suffix keeps the lookup binary and unambiguous.
+    char target_key_buf[255 + 2];
+    const size_t host_len = parsed->host.size();
+    std::memcpy(target_key_buf, parsed->host.data(), host_len);
+    const uint16_t port_be = htons(parsed->port);
+    std::memcpy(target_key_buf + host_len, &port_be, sizeof(port_be));
+    std::string_view target_key_sv(target_key_buf, host_len + sizeof(port_be));
 
     std::shared_ptr<Ss2022UdpTargetStream> stream;
     {
@@ -2202,39 +2137,29 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                 ::sendto(state->udp_fd, reply_wire.data(), reply_wire.size(), send_flags(),
                          reinterpret_cast<const sockaddr*>(&peer_copy), peer_len_copy);
             });
-            session->targets.emplace(target_key, stream);
-
-            {
-                std::lock_guard<std::mutex> wlock(conn_mutex_);
-                if (stopping_.load() || state->stopping.load()) return;
-                ++active_workers_;
-            }
             Handoff flow{tag_, session->email,
                          Destination{parsed->host, parsed->port, Transport::Udp}, stream};
-            spawn_detached_worker([this, state, session, flow = std::move(flow),
-                                   target_key = std::move(target_key)]() mutable {
+            auto it = session->targets.emplace(target_key, stream).first;
+            auto task = [this, state, session, flow = std::move(flow),
+                         target_key = std::move(target_key)]() mutable {
                 if (!state->stopping.load()) {
                     std::vector<Rule> no_rules;
                     outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default,
                                        stats_, std::nullopt);
                 }
-                {
-                    std::lock_guard<std::mutex> cl(session->mutex);
-                    auto erase_it = session->targets.find(target_key);
-                    if (erase_it != session->targets.end()) session->targets.erase(erase_it);
-                }
-                {
-                    std::lock_guard<std::mutex> wlock(conn_mutex_);
-                    --active_workers_;
-                }
-                conn_cv_.notify_all();
-            });
+                std::lock_guard<std::mutex> cl(session->mutex);
+                session->targets.erase(target_key);
+            };
+            if (!start_worker(-1, std::move(task))) {
+                session->targets.erase(it);
+                return;
+            }
         } else {
             stream = tit->second;
         }
     }
 
-    stream->push(std::move(parsed->payload));
+    stream->push(parsed->payload);
 }
 
 // ------------------------ SS2022 Landing Client Dialer ----------------------

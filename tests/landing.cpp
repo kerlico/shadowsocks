@@ -321,6 +321,20 @@ void test_cipher_tcp_and_udp(const std::string& method, const std::string& key_b
         }
         assert(received == std::string(65536, 'b'));
         stream->close_write();
+
+        // Drain the first maximum-size response and a following frame through
+        // tiny application reads after the sender has half-closed.
+        auto partial = dial(Destination{"target.ss2022.test", tcp_echo, Transport::Tcp});
+        assert(partial && partial->write(&request, 1) == 1);
+        partial->close_write();
+        uint8_t buf[113];
+        size_t total = 0;
+        while (size_t n = partial->read(buf, sizeof(buf))) {
+            assert(n <= sizeof(buf));
+            for (size_t i = 0; i < n; ++i) assert(buf[i] == 'b');
+            total += n;
+        }
+        assert(total == 65536);
     }
 
     // UDP: multiple datagrams on the same session.
@@ -338,6 +352,22 @@ void test_cipher_tcp_and_udp(const std::string& method, const std::string& key_b
             size_t got = stream->read(buf, sizeof(buf));
             assert(got == msg.size());
             assert(std::memcmp(buf, msg.data(), got) == 0);
+        }
+
+        // The receiver may reuse its scratch buffer before queued packets drain.
+        // Loopback UDP can reorder, so identify each datagram by its contents.
+        uint8_t packet[1200];
+        for (int i = 0; i < 8; ++i) {
+            std::memset(packet, i, sizeof(packet));
+            assert(stream->write(packet, sizeof(packet)) == sizeof(packet));
+        }
+        bool seen[8]{};
+        for (int i = 0; i < 8; ++i) {
+            assert(stream->read(packet, sizeof(packet)) == sizeof(packet));
+            const unsigned id = packet[0];
+            assert(id < 8 && !seen[id]);
+            seen[id] = true;
+            for (uint8_t value : packet) assert(value == id);
         }
     }
 
@@ -534,6 +564,31 @@ int main() {
                                   std::chrono::steady_clock::now() - t0)
                                   .count();
             assert(elapsed_ms < 200);
+        }
+
+        // Start the reader during classic coalescing, then exceed loopback's
+        // socket windows in one write. The echo must drain concurrently.
+        {
+            // Prepare the payload before the test's 250 ms handshake deadline starts.
+            std::vector<uint8_t> data(32 * 1024 * 1024);
+            for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 131 + 7);
+            auto dial = make_ss2022_landing(
+                {"127.0.0.1", tcp_in.bound_port(), "aes-256-gcm", "alice-secret-pw", nullptr});
+            auto s = dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            assert(s);
+            std::thread writer([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                assert(s->write(data.data(), data.size()) == data.size());
+                s->close_write();
+            });
+            uint8_t buf[16384];
+            for (size_t offset = 0; offset < data.size();) {
+                const size_t n = s->read(buf, sizeof(buf));
+                assert(n > 0 && n <= data.size() - offset);
+                assert(std::memcmp(data.data() + offset, buf, n) == 0);
+                offset += n;
+            }
+            writer.join();
         }
 
         // Fix 2a: Classic SS landing MUST coalesce SOCKS5_ADDR + first payload into chunk 0
