@@ -85,7 +85,8 @@ private:
 
     std::atomic<int> classic_drain_timeout_ms_{15'000};
 
-    int listen_fd_{-1};
+    int stop_pipe_[2]{-1, -1};
+    std::atomic<int> listen_fd_{-1};
     std::thread accept_thread_;
 
     std::shared_ptr<UdpState> udp_state_;

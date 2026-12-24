@@ -97,6 +97,8 @@ stateDiagram-v2
 
 The TCP inbound decrypts in place in the receive buffer and hands the flow to `kerlico-outbound`; multi-chunk streams avoid copies on the request path (see [optimization.md §2](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md)). UDP keeps per-session state with sticky outbound choice (`architecture.md` §4.3). A classic-mode TCP session that never authenticates is drained with a timeout instead of holding resources.
 
+Both listeners poll the same stop pipe. On teardown, closing its write end wakes both threads even if the platform cannot shut down a listening socket. The TCP listener is nonblocking and accepted streams use blocking I/O. The listener closes after the accept thread exits. UDP closes after the receiver and reply workers exit. Workers signal completion under the lifetime mutex.
+
 ## 7. Configuration
 
 Inbound `settings` (`src/module.cpp`):
@@ -129,6 +131,7 @@ Landing `settings`:
 | `ss2022` | method parsing, subkey / identity-subkey derivation, AEAD roundtrip with the official nonce, key decoding (hex / base64 / `iPSK:uPSK`), TCP header parsing, UDP codecs (AES-GCM, EIH, XChaCha20) |
 | `ss2022_inbound` | end-to-end with a hand-rolled SIP022 client: relay through an echo, stale timestamp and bad key rejected |
 | `ss2022_landing` | inbound ↔ landing over all 3 SIP022 ciphers, TCP multi-chunk and partial reads, domain ATYP preservation, UDP, multi-user EIH, IPv6, multi-landing failover |
+| `ss2022_shutdown` | concurrent incomplete handshakes, TCP and UDP shutdown, descriptor recovery |
 
 ## 10. Performance
 

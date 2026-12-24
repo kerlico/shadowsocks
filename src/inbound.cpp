@@ -1260,46 +1260,45 @@ Ss2022Inbound::Ss2022Inbound(std::string tag, Outbound& outbound, Stats& stats,
 
 Ss2022Inbound::~Ss2022Inbound() {
     stopping_.store(true);
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
-    if (accept_thread_.joinable()) accept_thread_.join();
-
+    // Closing the sole writer wakes both pollers even on systems where
+    // shutdown on a listener or unconnected UDP socket returns ENOTCONN.
+    if (stop_pipe_[1] >= 0) ::close(stop_pipe_[1]);
+    const int listener = listen_fd_.load();
+    if (listener >= 0) ::shutdown(listener, SHUT_RDWR);
     if (udp_state_) {
         udp_state_->stopping.store(true);
-        {
-            std::lock_guard<std::mutex> lock(udp_state_->sessions_mutex);
-            auto close_map = [](auto& smap) {
-                for (auto& [skey, sess] : smap) {
-                    (void)skey;
-                    if (!sess) continue;
-                    std::lock_guard<std::mutex> slock(sess->mutex);
-                    for (auto& [tkey, stream] : sess->targets) {
-                        (void)tkey;
-                        if (stream) stream->close_input();
-                    }
-                    sess->targets.clear();
-                }
-                smap.clear();
-            };
-            close_map(udp_state_->sessions_curr);
-            close_map(udp_state_->sessions_prev);
-        }
-        if (udp_state_->udp_fd >= 0) {
-            ::shutdown(udp_state_->udp_fd, SHUT_RDWR);
-            ::close(udp_state_->udp_fd);
-            udp_state_->udp_fd = -1;
-        }
+        if (udp_state_->udp_fd >= 0) ::shutdown(udp_state_->udp_fd, SHUT_RDWR);
     }
+    // Keep descriptors reserved until their last possible users have exited.
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (listener >= 0) ::close(listener);
     if (udp_thread_.joinable()) udp_thread_.join();
+    if (stop_pipe_[0] >= 0) ::close(stop_pipe_[0]);
+    if (udp_state_) {
+        std::lock_guard<std::mutex> lock(udp_state_->sessions_mutex);
+        auto close_map = [](auto& smap) {
+            for (auto& [skey, sess] : smap) {
+                (void)skey;
+                if (!sess) continue;
+                std::lock_guard<std::mutex> slock(sess->mutex);
+                for (auto& [tkey, stream] : sess->targets) {
+                    (void)tkey;
+                    if (stream) stream->close_input();
+                }
+                sess->targets.clear();
+            }
+            smap.clear();
+        };
+        close_map(udp_state_->sessions_curr);
+        close_map(udp_state_->sessions_prev);
+    }
 
     std::unique_lock<std::mutex> lock(conn_mutex_);
     for (int fd : active_fds_) {
         ::shutdown(fd, SHUT_RDWR);
     }
     conn_cv_.wait(lock, [this] { return active_workers_ == 0; });
+    if (udp_state_ && udp_state_->udp_fd >= 0) ::close(udp_state_->udp_fd);
 }
 
 void Ss2022Inbound::untrack_fd(int fd) {
@@ -1360,6 +1359,7 @@ bool Ss2022Inbound::listen(const std::string& address, uint16_t port, Transport 
     int family = 0;
     if (!parse_ip_sockaddr(address, port, ss, ss_len, family)) return false;
 
+    if (stop_pipe_[0] < 0 && ::pipe(stop_pipe_) != 0) return false;
     if (transport == Transport::Tcp) {
         if (listen_fd_ >= 0) return false;
         int fd = ::socket(family, SOCK_STREAM, 0);
@@ -1374,6 +1374,11 @@ bool Ss2022Inbound::listen(const std::string& address, uint16_t port, Transport 
         }
         if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
             ::listen(fd, 64) < 0) {
+            ::close(fd);
+            return false;
+        }
+        int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
             ::close(fd);
             return false;
         }
@@ -1477,10 +1482,20 @@ bool Ss2022Inbound::remove_user(const std::string& email) {
 }
 
 void Ss2022Inbound::serve() {
+    const int listener = listen_fd_.load();
+    pollfd fds[] = {{listener, POLLIN, 0}, {stop_pipe_[0], POLLIN, 0}};
     while (!stopping_.load()) {
-        int fd = ::accept(listen_fd_, nullptr, nullptr);
-        if (fd < 0) {
-            if (stopping_.load()) break;
+        if (::poll(fds, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[1].revents || stopping_.load()) break;
+        int fd = ::accept(listener, nullptr, nullptr);
+        if (fd < 0) continue;
+        // BSD sockets inherit O_NONBLOCK from the listener.
+        int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 || ((flags & O_NONBLOCK) && ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0)) {
+            ::close(fd);
             continue;
         }
         set_socket_nosigpipe(fd, /*tcp=*/true);
@@ -1495,11 +1510,10 @@ void Ss2022Inbound::serve() {
         }
         spawn_detached_worker([this, fd]() {
             handle_connection(fd);
-            {
-                std::lock_guard<std::mutex> lock(conn_mutex_);
-                active_fds_.erase(fd);
-                --active_workers_;
-            }
+            // handle_connection untracks before close. A new connection may
+            // already own the same fd number by the time it returns.
+            std::lock_guard<std::mutex> lock(conn_mutex_);
+            --active_workers_;
             conn_cv_.notify_all();
         });
     }
@@ -1939,8 +1953,9 @@ void Ss2022Inbound::serve_udp() {
     while (!stopping_.load() && !state->stopping.load()) {
         int ufd = state->udp_fd;
         if (ufd < 0) break;
-        pollfd pfd{ufd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 200);
+        pollfd fds[] = {{ufd, POLLIN, 0}, {stop_pipe_[0], POLLIN, 0}};
+        int pr = ::poll(fds, 2, 200);
+        if (pr > 0 && (fds[1].revents || stopping_.load())) break;
         if (pr < 0) {
             if (errno == EINTR) continue;
             if (stopping_.load() || state->stopping.load()) break;
@@ -1975,7 +1990,7 @@ void Ss2022Inbound::serve_udp() {
 
         sockaddr_storage from{};
         socklen_t from_len = sizeof(from);
-        ssize_t n = ::recvfrom(ufd, buffer, sizeof(buffer), 0,
+        ssize_t n = ::recvfrom(ufd, buffer, sizeof(buffer), MSG_DONTWAIT,
                                reinterpret_cast<sockaddr*>(&from), &from_len);
         if (n <= 0) {
             if (stopping_.load() || state->stopping.load()) break;
@@ -2223,10 +2238,8 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                     auto erase_it = session->targets.find(target_key);
                     if (erase_it != session->targets.end()) session->targets.erase(erase_it);
                 }
-                {
-                    std::lock_guard<std::mutex> wlock(conn_mutex_);
-                    --active_workers_;
-                }
+                std::lock_guard<std::mutex> wlock(conn_mutex_);
+                --active_workers_;
                 conn_cv_.notify_all();
             });
         } else {
