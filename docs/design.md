@@ -154,4 +154,11 @@ Landing `settings`:
 
 ## 10. Performance
 
-See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md): §1.1 subkey factoring (invariant caching), §2.2 in-place decrypt + `writev`, and §7.3 for the verification discipline and measured-baseline method.
+The table compares ordinary C++ `operator new` calls across the entire process against `33db23e` on macOS 26.5.1 arm64, Apple Clang 21, Release. A single AES-128-GCM landing sent 1,000 sequential 1,200-byte UDP requests through the matching inbound to an IPv4 loopback echo after 16 warmups. The driver checked each reply and slept 150 µs before the next request.
+
+| Method | Calls before / after | Requested bytes before / after |
+|---|---:|---:|
+| Classic | 4,002 / 2,000 | 1,412,096 / 192,000 |
+| SIP022 | 1,002 / 0 | 1,204,096 / 0 |
+
+This workload usually finds a waiting reader. Bursts can still allocate queue storage. The two classic replay filters each allocate a salt entry for every round trip. A separate 4 KiB short-read test with increasing record sizes eliminated the transient plaintext allocations on both TCP peers. Paced CPU measurements varied with the scheduling interval, so these counts imply no general throughput gain. See [optimization.md §7.3](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared verification procedure.
