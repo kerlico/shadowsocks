@@ -6,7 +6,6 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
-#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -642,8 +641,20 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait_for(lock, std::chrono::seconds(60),
-                        [&] { return !pending_.empty() || closed_; });
+        if (!capacity) return 0;
+        if (pending_.empty() && !closed_) {
+            // One SDK reader per target. The lock pins its destination until
+            // delivery, timeout or close. A following packet must queue.
+            waiting_ = {buffer, capacity};
+            ready_.wait_for(lock, std::chrono::seconds(60),
+                            [&] { return delivered_.has_value() || closed_; });
+            waiting_ = {};
+            if (delivered_) {
+                const size_t n = *delivered_;
+                delivered_.reset();
+                return n;
+            }
+        }
         if (pending_.empty()) return 0;
         auto pkt = std::move(pending_.front());
         pending_.pop_front();
@@ -662,7 +673,7 @@ public:
         return length;
     }
 
-    void push(std::vector<uint8_t> payload) {
+    void push(std::span<const uint8_t> payload) {
         if (payload.size() > kMaxUdpQueueBytes) return;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -670,10 +681,16 @@ public:
                 queued_bytes_ + payload.size() > kMaxUdpQueueBytes) {
                 return;
             }
-            queued_bytes_ += payload.size();
-            pending_.push_back(std::move(payload));
+            if (waiting_.data() && !delivered_) {
+                const size_t n = std::min(waiting_.size(), payload.size());
+                if (n) std::memcpy(waiting_.data(), payload.data(), n);
+                delivered_ = n;
+            } else {
+                pending_.emplace_back(payload.begin(), payload.end());
+                queued_bytes_ += payload.size();
+            }
         }
-        ready_.notify_one();
+        ready_.notify_all();
     }
 
     void close_input() {
@@ -697,6 +714,8 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::vector<uint8_t>> pending_;
+    std::span<uint8_t> waiting_;
+    std::optional<size_t> delivered_;
     size_t queued_bytes_{0};
     bool closed_{false};
     std::function<void(const uint8_t*, size_t)> on_reply_;
@@ -1056,8 +1075,7 @@ public:
                 auto parsed = open_classic_udp_packet_view(
                     method_, user_key_, raw, static_cast<size_t>(n), rx_scratch_);
                 if (!parsed.has_value()) continue;
-                std::vector<uint8_t> salt_vec(raw, raw + method_.salt_size);
-                if (!classic_salt_replay_.check_and_insert(salt_vec)) continue;
+                if (!classic_salt_replay_.check_and_insert(raw, method_.salt_size)) continue;
                 last_activity_sec_.store(now_steady_sec(), std::memory_order_relaxed);
                 size_t copy_len = std::min(capacity, parsed->payload_len);
                 if (copy_len > 0) {
@@ -1933,7 +1951,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         snap = account_snapshot_;
     }
 
-    std::optional<UdpClientPacket> parsed;
+    std::optional<UdpClientPacketView> parsed;
     const std::vector<uint8_t>* matched_key = nullptr;
     std::array<uint8_t, 16> matched_user_hash{};
     std::shared_ptr<const XChaChaCipher> matched_xchacha;
@@ -1970,13 +1988,13 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
             std::lock_guard<std::mutex> lock(udp_replay_mutex_);
             if (!udp_salt_filter_.check_and_insert(data, cipher_kind_.salt_size)) return;
         }
-        UdpClientPacket pkt;
+        UdpClientPacketView pkt;
         pkt.client_session_id = hash_sockaddr(from);
         pkt.packet_id = 0;
         pkt.timestamp = now_timestamp();
         pkt.host = std::move(classic_pkt->host);
         pkt.port = classic_pkt->port;
-        pkt.payload.assign(classic_pkt->payload, classic_pkt->payload + classic_pkt->payload_len);
+        pkt.payload = {classic_pkt->payload, classic_pkt->payload_len};
         parsed = std::move(pkt);
     }
 
@@ -2078,14 +2096,13 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         }
     }
 
-    char target_key_buf[272];
-    std::memcpy(target_key_buf, parsed->host.data(), parsed->host.size());
-    int suffix_len = std::snprintf(target_key_buf + parsed->host.size(),
-                                   sizeof(target_key_buf) - parsed->host.size(), "|%u",
-                                   static_cast<unsigned>(parsed->port));
-    if (suffix_len <= 0) return;
-    std::string_view target_key_sv(target_key_buf,
-                                   parsed->host.size() + static_cast<size_t>(suffix_len));
+    // Fixed-width network-order suffix keeps the lookup binary and unambiguous.
+    char target_key_buf[255 + 2];
+    const size_t host_len = parsed->host.size();
+    std::memcpy(target_key_buf, parsed->host.data(), host_len);
+    const uint16_t port_be = htons(parsed->port);
+    std::memcpy(target_key_buf + host_len, &port_be, sizeof(port_be));
+    std::string_view target_key_sv(target_key_buf, host_len + sizeof(port_be));
 
     std::shared_ptr<Ss2022UdpTargetStream> stream;
     {
@@ -2167,7 +2184,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         }
     }
 
-    stream->push(std::move(parsed->payload));
+    stream->push(parsed->payload);
 }
 
 // ------------------------ SS2022 Landing Client Dialer ----------------------

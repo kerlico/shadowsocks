@@ -12,7 +12,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
-#include <cstdio>
+#include <charconv>
 #include <cstring>
 #include <new>
 #include <sys/random.h>
@@ -148,6 +148,35 @@ const XChaChaCipher* get_cached_xchacha(const uint8_t* key, size_t key_size) {
     return slot.populated ? &(*slot.cipher) : nullptr;
 }
 
+// UDP separate headers reuse the same user or identity key. Keep only the
+// last schedule in each direction. TCP identity subkeys remain one-shot.
+template <bool Encrypt>
+bool udp_header_block(const std::vector<uint8_t>& key, const uint8_t in[16], uint8_t out[16]) {
+    if (key.size() != 16 && key.size() != 32) return false;
+    struct Schedule {
+        AES_KEY aes;
+        uint8_t key[32];
+        size_t size{0};
+        void reset() {
+            OPENSSL_cleanse(&aes, sizeof(aes));
+            OPENSSL_cleanse(key, sizeof(key));
+            size = 0;
+        }
+        ~Schedule() { reset(); }
+    };
+    thread_local Schedule slot;
+    if (slot.size != key.size() || CRYPTO_memcmp(slot.key, key.data(), key.size()) != 0) {
+        slot.reset();
+        const auto init = Encrypt ? AES_set_encrypt_key : AES_set_decrypt_key;
+        if (init(key.data(), static_cast<unsigned>(key.size() * 8), &slot.aes) != 0) return false;
+        std::memcpy(slot.key, key.data(), key.size());
+        slot.size = key.size();
+    }
+    if constexpr (Encrypt) AES_encrypt(in, out, &slot.aes);
+    else AES_decrypt(in, out, &slot.aes);
+    return true;
+}
+
 // Per-thread direct-mapped cache of AES-128/256-GCM UDP session AEAD contexts keyed by
 // `(CipherKind, user_key, 8-byte session_id_be)` to avoid re-deriving the BLAKE3 subkey
 // and re-running AES-GCM GHASH key schedule on every packet of an active UDP session.
@@ -220,7 +249,12 @@ bool skip_socks_address(const uint8_t* data, size_t length, size_t& at, uint16_t
     }
 }
 
-std::optional<UdpClientPacket> parse_udp_client_body(uint64_t client_session_id,
+UdpClientPacket own_packet(UdpClientPacketView&& p) {
+    return {p.client_session_id, p.packet_id, p.timestamp, std::move(p.host), p.port,
+            {p.payload.begin(), p.payload.end()}};
+}
+
+std::optional<UdpClientPacketView> parse_udp_client_body(uint64_t client_session_id,
                                                      uint64_t packet_id,
                                                      const uint8_t* body, size_t body_len) {
     // [type(1 == 0), timestamp(8 BE), padding_size(2 BE), padding, SOCKS_ADDR, payload]
@@ -238,13 +272,13 @@ std::optional<UdpClientPacket> parse_udp_client_body(uint64_t client_session_id,
         return std::nullopt;
     }
 
-    UdpClientPacket pkt;
+    UdpClientPacketView pkt;
     pkt.client_session_id = client_session_id;
     pkt.packet_id = packet_id;
     pkt.timestamp = timestamp;
     pkt.host = std::move(host);
     pkt.port = port;
-    pkt.payload.assign(body + at, body + body_len);
+    pkt.payload = {body + at, body_len - at};
     return pkt;
 }
 
@@ -511,13 +545,22 @@ bool decode_socks_address(const uint8_t* data, size_t length, size_t& at,
     if (at >= length) return false;
     uint8_t atyp = data[at];
     switch (atyp) {
-        case 0x01: {
-            if (length < at + 1 + 4 + 2) return false;
-            char text[16];
-            std::snprintf(text, sizeof(text), "%u.%u.%u.%u", data[at + 1], data[at + 2],
-                          data[at + 3], data[at + 4]);
-            host = text;
-            at += 5;
+        case 0x01:
+        case 0x04: {
+            const bool v4 = atyp == 0x01;
+            const size_t bytes = v4 ? 4 : 16;
+            if (length - at < 1 + bytes + 2) return false;
+            // Keep the existing uncompressed IPv6 spelling for routing keys.
+            char text[39];  // Eight four-digit hex groups and seven separators.
+            char* end = text;
+            const uint8_t* ip = data + at + 1;
+            for (size_t i = 0; i < bytes; i += v4 ? 1 : 2) {
+                if (i) *end++ = v4 ? '.' : ':';
+                unsigned value = v4 ? ip[i] : read_u16_be(ip + i);
+                end = std::to_chars(end, text + sizeof(text), value, v4 ? 10 : 16).ptr;
+            }
+            host.assign(text, end);
+            at += 1 + bytes;
             break;
         }
         case 0x03: {
@@ -527,22 +570,6 @@ bool decode_socks_address(const uint8_t* data, size_t length, size_t& at,
             if (std::memchr(data + at + 2, '\0', name_length) != nullptr) return false;
             host.assign(reinterpret_cast<const char*>(data) + at + 2, name_length);
             at += 2 + name_length;
-            break;
-        }
-        case 0x04: {
-            if (length < at + 1 + 16 + 2) return false;
-            char text[46];
-            std::snprintf(text, sizeof(text), "%x:%x:%x:%x:%x:%x:%x:%x",
-                          (data[at + 1] << 8) | data[at + 2],
-                          (data[at + 3] << 8) | data[at + 4],
-                          (data[at + 5] << 8) | data[at + 6],
-                          (data[at + 7] << 8) | data[at + 8],
-                          (data[at + 9] << 8) | data[at + 10],
-                          (data[at + 11] << 8) | data[at + 12],
-                          (data[at + 13] << 8) | data[at + 14],
-                          (data[at + 15] << 8) | data[at + 16]);
-            host = text;
-            at += 17;
             break;
         }
         default:
@@ -849,7 +876,7 @@ bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t
     out.resize(prefix_len + body_len + 16);
 
     const auto& outer_psk = identity_keys.empty() ? user_key : identity_keys[0];
-    if (!aes_ecb_encrypt_block(outer_psk.data(), outer_psk.size(), header, out.data())) {
+    if (!udp_header_block<true>(outer_psk, header, out.data())) {
         out.clear();
         return false;
     }
@@ -860,7 +887,7 @@ bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t
         uint8_t xored[16];
         identity_hash16(ipskn.data(), ipskn.size(), xored);
         for (int j = 0; j < 16; ++j) xored[j] ^= header[j];
-        if (!aes_ecb_encrypt_block(ipsk.data(), ipsk.size(), xored, out.data() + 16 + i * 16)) {
+        if (!udp_header_block<true>(ipsk, xored, out.data() + 16 + i * 16)) {
             out.clear();
             return false;
         }
@@ -901,7 +928,7 @@ bool seal_udp_client_packet(const Method& method, const std::vector<uint8_t>& us
                                        packet_id, timestamp, host, port, payload, payload_len, out);
 }
 
-std::optional<UdpClientPacket> open_udp_client_packet_direct_fast(
+std::optional<UdpClientPacketView> open_udp_client_packet_direct_fast(
     const Method& method, const std::vector<uint8_t>& key, const XChaChaCipher* xchacha,
     const uint8_t* data, size_t length, std::vector<uint8_t>& scratch) {
     if (key.size() != method.key_size) return std::nullopt;
@@ -925,7 +952,7 @@ std::optional<UdpClientPacket> open_udp_client_packet_direct_fast(
 
     if (length < 16 + 1 + 8 + 2 + 4 + 16) return std::nullopt;
     uint8_t header[16];
-    if (!aes_ecb_decrypt_block(key.data(), key.size(), data, header)) return std::nullopt;
+    if (!udp_header_block<false>(key, data, header)) return std::nullopt;
     uint64_t session_id = read_u64_be(header);
     uint64_t packet_id = read_u64_be(header + 8);
 
@@ -940,11 +967,13 @@ std::optional<UdpClientPacket> open_udp_client_packet_direct_fast(
 
 std::optional<UdpClientPacket> open_udp_client_packet_direct(
     const Method& method, const std::vector<uint8_t>& key, const uint8_t* data, size_t length) {
-    return open_udp_client_packet_direct_fast(method, key, nullptr, data, length,
-                                              tls_udp_scratch());
+    auto p = open_udp_client_packet_direct_fast(method, key, nullptr, data, length,
+                                                tls_udp_scratch());
+    if (!p) return std::nullopt;
+    return own_packet(std::move(*p));
 }
 
-std::optional<std::pair<std::array<uint8_t, 16>, UdpClientPacket>> open_udp_client_packet_eih_fast(
+std::optional<std::pair<std::array<uint8_t, 16>, UdpClientPacketView>> open_udp_client_packet_eih_fast(
     const Method& method, const std::vector<uint8_t>& server_key,
     const std::function<const std::vector<uint8_t>*(const std::array<uint8_t, 16>&)>&
         lookup_user_key,
@@ -953,11 +982,11 @@ std::optional<std::pair<std::array<uint8_t, 16>, UdpClientPacket>> open_udp_clie
     if (length < 16 + 16 + 1 + 8 + 2 + 4 + 16) return std::nullopt;
 
     uint8_t header[16];
-    if (!aes_ecb_decrypt_block(server_key.data(), server_key.size(), data, header)) {
+    if (!udp_header_block<false>(server_key, data, header)) {
         return std::nullopt;
     }
     uint8_t eih_dec[16];
-    if (!aes_ecb_decrypt_block(server_key.data(), server_key.size(), data + 16, eih_dec)) {
+    if (!udp_header_block<false>(server_key, data + 16, eih_dec)) {
         return std::nullopt;
     }
     std::array<uint8_t, 16> user_hash{};
@@ -985,36 +1014,16 @@ std::optional<std::pair<std::array<uint8_t, 16>, UdpClientPacket>> open_udp_clie
     const std::function<std::optional<std::vector<uint8_t>>(const std::array<uint8_t, 16>&)>&
         lookup_user_key,
     const uint8_t* data, size_t length) {
-    if (!method.supports_eih || server_key.size() != method.key_size) return std::nullopt;
-    if (length < 16 + 16 + 1 + 8 + 2 + 4 + 16) return std::nullopt;
-
-    uint8_t header[16];
-    if (!aes_ecb_decrypt_block(server_key.data(), server_key.size(), data, header)) {
-        return std::nullopt;
-    }
-    uint8_t eih_dec[16];
-    if (!aes_ecb_decrypt_block(server_key.data(), server_key.size(), data + 16, eih_dec)) {
-        return std::nullopt;
-    }
-    std::array<uint8_t, 16> user_hash{};
-    for (int i = 0; i < 16; ++i) user_hash[i] = eih_dec[i] ^ header[i];
-
-    auto user_key = lookup_user_key(user_hash);
-    if (!user_key.has_value() || user_key->size() != method.key_size) return std::nullopt;
-
-    auto& scratch = tls_udp_scratch();
-    uint64_t session_id = read_u64_be(header);
-    uint64_t packet_id = read_u64_be(header + 8);
-    const size_t body_len = length - 32 - 16;
-    if (scratch.size() < body_len) scratch.resize(body_len);
-    const AeadCipher& aead =
-        get_session_udp_aead(method.kind, user_key->data(), user_key->size(), header);
-    if (!aead.open_nonce_to(header + 4, 12, data + 32, length - 32, scratch.data())) {
-        return std::nullopt;
-    }
-    auto parsed = parse_udp_client_body(session_id, packet_id, scratch.data(), body_len);
-    if (!parsed.has_value()) return std::nullopt;
-    return std::make_pair(user_hash, std::move(*parsed));
+    std::optional<std::vector<uint8_t>> key;
+    auto p = open_udp_client_packet_eih_fast(
+        method, server_key,
+        [&](const auto& hash) {
+            key = lookup_user_key(hash);
+            return key ? &*key : nullptr;
+        },
+        data, length, tls_udp_scratch());
+    if (!p) return std::nullopt;
+    return std::make_pair(p->first, own_packet(std::move(p->second)));
 }
 
 bool seal_udp_server_packet_fast(const Method& method, const std::vector<uint8_t>& user_key,
@@ -1080,7 +1089,7 @@ bool seal_udp_server_packet_fast(const Method& method, const std::vector<uint8_t
     const size_t body_len = 1 + 8 + 8 + 2 + padding_len + addr_len + payload_len;
     out.resize(16 + body_len + 16);
 
-    if (!aes_ecb_encrypt_block(user_key.data(), user_key.size(), header, out.data())) {
+    if (!udp_header_block<true>(user_key, header, out.data())) {
         out.clear();
         return false;
     }
@@ -1146,7 +1155,7 @@ std::optional<UdpServerPacketView> open_udp_server_packet_view(
 
     if (length < 16 + 1 + 8 + 8 + 2 + 4 + 16) return std::nullopt;
     uint8_t header[16];
-    if (!aes_ecb_decrypt_block(user_key.data(), user_key.size(), data, header)) return std::nullopt;
+    if (!udp_header_block<false>(user_key, data, header)) return std::nullopt;
     uint64_t server_session_id = read_u64_be(header);
     uint64_t packet_id = read_u64_be(header + 8);
 
@@ -1185,7 +1194,7 @@ std::optional<UdpServerPacket> open_udp_server_packet(const Method& method,
 
     if (length < 16 + 1 + 8 + 8 + 2 + 4 + 16) return std::nullopt;
     uint8_t header[16];
-    if (!aes_ecb_decrypt_block(user_key.data(), user_key.size(), data, header)) return std::nullopt;
+    if (!udp_header_block<false>(user_key, data, header)) return std::nullopt;
     uint64_t server_session_id = read_u64_be(header);
     uint64_t packet_id = read_u64_be(header + 8);
 

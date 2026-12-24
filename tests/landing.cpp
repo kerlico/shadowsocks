@@ -353,6 +353,22 @@ void test_cipher_tcp_and_udp(const std::string& method, const std::string& key_b
             assert(got == msg.size());
             assert(std::memcmp(buf, msg.data(), got) == 0);
         }
+
+        // The receiver may reuse its scratch buffer before queued packets drain.
+        // Loopback UDP can reorder, so identify each datagram by its contents.
+        uint8_t packet[1200];
+        for (int i = 0; i < 8; ++i) {
+            std::memset(packet, i, sizeof(packet));
+            assert(stream->write(packet, sizeof(packet)) == sizeof(packet));
+        }
+        bool seen[8]{};
+        for (int i = 0; i < 8; ++i) {
+            assert(stream->read(packet, sizeof(packet)) == sizeof(packet));
+            const unsigned id = packet[0];
+            assert(id < 8 && !seen[id]);
+            seen[id] = true;
+            for (uint8_t value : packet) assert(value == id);
+        }
     }
 
     assert(stats.get("user>>>alice@ss>>>traffic>>>uplink") > 42'000);

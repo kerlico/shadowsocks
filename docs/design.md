@@ -56,9 +56,15 @@ flowchart TB
 
 ## 4. Wire format
 
-TCP: per-direction random salt, then chunks `[encrypted length BE u16][len tag][encrypted payload][payload tag]`. The first payload starts with `[salt-derived-subkey AEAD over][unix time BE u64][length u16][ATYP target][initial data]`. Timestamps outside the window are dropped.
+Each TCP direction starts with a random salt. The classic first chunk contains the target address and optional payload. SIP022 uses an authenticated first header (type, timestamp, length, plus the request salt in the response) and an authenticated first body. A client body begins with the target, padding length and padding. Later records carry an authenticated big-endian length followed by an authenticated payload, with a 16-byte tag for each. The classic payload limit is 16,383 bytes and the SIP022 limit is 65,535 bytes.
 
-UDP: `[salt][AEAD over[timestamp][length][ATYP target][payload]]`, with session identity derived from `(source address, salt)`; EIH prepends `[PSK id u8][encrypted identity]` per user when a server key is set.
+| UDP method | Datagram |
+|---|---|
+| Classic | Random salt, then the authenticated target address and payload |
+| SIP022 AES | Encrypted 16-byte session and packet IDs, optional client identity headers, then an authenticated body |
+| SIP022 ChaCha | 24-byte nonce, then authenticated session and packet IDs and body |
+
+The SIP022 body carries the direction, timestamp, client session ID in replies, padding length, padding, address and payload.
 
 ## 5. Handshake and session lifecycle
 
@@ -108,6 +114,8 @@ flowchart LR
 
 Both TCP directions open whole records directly into the caller's buffer when it fits. A short read keeps the authenticated remainder in the receive slab. Reads and sniffing drain it before a refill can move the bytes. The classic landing seals its target address and first payload as one record without assembling a temporary plaintext. Failed classic handshakes drain until EOF or the handshake deadline.
 
+UDP decoding returns a view into receiver scratch. The inbound checks authentication, timestamp and replay as applicable before handing the payload to a target. Under the target mutex, a waiting SDK reader receives one datagram directly. Further arrivals own their queued bytes before scratch is reused, with the existing limits of 256 packets and 256 KiB per target. The internal lookup key ends in a two-byte port. SIP022 AES header processing retains one BoringSSL key schedule per direction per thread and clears it on key change or thread exit. Classic packets still derive independent subkeys from fresh salts.
+
 Both listeners poll the same stop pipe. On teardown, closing its write end wakes both threads even if the platform cannot shut down a listening socket. The TCP listener is nonblocking and accepted streams use blocking I/O. The listener closes after the accept thread exits. UDP closes after the receiver and reply workers exit. Workers signal completion under the lifetime mutex.
 
 ## 7. Configuration
@@ -131,7 +139,7 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Replay protection: timestamp window on the first chunk, per-salt session identity on UDP, and a classic-salt bloom filter on TCP. Failures drop silently — no distinguishable error replies.
+- Replay protection: timestamp window on the first chunk, a per-session packet window on SIP022 UDP, a separate salt filter on classic UDP, and a classic-salt bloom filter on TCP. Failures drop silently — no distinguishable error replies.
 - `ss2022` nodes refuse classic methods at startup rather than silently downgrading.
 - Keys and `serverKey` never appear in logs, the API or error messages.
 
@@ -139,9 +147,9 @@ Landing `settings`:
 
 | Test | Covers |
 |---|---|
-| `ss2022` | method parsing, subkey / identity-subkey derivation, AEAD roundtrip with the official nonce, key decoding (hex / base64 / `iPSK:uPSK`), TCP header parsing, UDP codecs (AES-GCM, EIH, XChaCha20) |
+| `ss2022` | method parsing, subkey / identity-subkey derivation, AEAD roundtrip with the official nonce, key decoding (hex / base64 / `iPSK:uPSK`), TCP header parsing, UDP scratch views, key changes, tampering, EIH, XChaCha20, classic split-record equivalence |
 | `ss2022_inbound` | end-to-end with a hand-rolled SIP022 client: relay through an echo, stale timestamp and bad key rejected |
-| `ss2022_landing` | inbound ↔ landing over all 3 SIP022 ciphers, TCP multi-chunk and partial reads, domain ATYP preservation, UDP, multi-user EIH, IPv6, multi-landing failover |
+| `ss2022_landing` | inbound ↔ landing over all six methods, TCP partial reads across half-close, domain ATYP preservation, burst UDP delivery, multi-user EIH, IPv6, multi-landing failover |
 | `ss2022_shutdown` | concurrent incomplete handshakes, TCP and UDP shutdown, descriptor recovery |
 
 ## 10. Performance
