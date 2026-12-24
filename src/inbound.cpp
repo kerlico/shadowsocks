@@ -1198,9 +1198,7 @@ Ss2022Inbound::Ss2022Inbound(std::string tag, Outbound& outbound, Stats& stats,
 
 Ss2022Inbound::~Ss2022Inbound() {
     stopping_.store(true);
-    // Closing the sole writer wakes both pollers even on systems where
-    // shutdown on a listener or unconnected UDP socket returns ENOTCONN.
-    if (stop_pipe_[1] >= 0) ::close(stop_pipe_[1]);
+    stop_.signal();
     const int listener = listen_fd_.load();
     if (listener >= 0) ::shutdown(listener, SHUT_RDWR);
     if (udp_state_) {
@@ -1211,7 +1209,7 @@ Ss2022Inbound::~Ss2022Inbound() {
     if (accept_thread_.joinable()) accept_thread_.join();
     if (listener >= 0) ::close(listener);
     if (udp_thread_.joinable()) udp_thread_.join();
-    if (stop_pipe_[0] >= 0) ::close(stop_pipe_[0]);
+    stop_.reset();
     if (udp_state_) {
         std::lock_guard<std::mutex> lock(udp_state_->sessions_mutex);
         auto close_map = [](auto& smap) {
@@ -1297,7 +1295,7 @@ bool Ss2022Inbound::listen(const std::string& address, uint16_t port, Transport 
     int family = 0;
     if (!parse_ip_sockaddr(address, port, ss, ss_len, family)) return false;
 
-    if (stop_pipe_[0] < 0 && ::pipe(stop_pipe_) != 0) return false;
+    if (!stop_.open()) return false;
     if (transport == Transport::Tcp) {
         if (listen_fd_ >= 0) return false;
         int fd = ::socket(family, SOCK_STREAM, 0);
@@ -1315,8 +1313,7 @@ bool Ss2022Inbound::listen(const std::string& address, uint16_t port, Transport 
             ::close(fd);
             return false;
         }
-        int flags = ::fcntl(fd, F_GETFL);
-        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        if (!prepare_listener(fd)) {
             ::close(fd);
             return false;
         }
@@ -1421,21 +1418,9 @@ bool Ss2022Inbound::remove_user(const std::string& email) {
 
 void Ss2022Inbound::serve() {
     const int listener = listen_fd_.load();
-    pollfd fds[] = {{listener, POLLIN, 0}, {stop_pipe_[0], POLLIN, 0}};
     while (!stopping_.load()) {
-        if (::poll(fds, 2, -1) < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (fds[1].revents || stopping_.load()) break;
-        int fd = ::accept(listener, nullptr, nullptr);
-        if (fd < 0) continue;
-        // BSD sockets inherit O_NONBLOCK from the listener.
-        int flags = ::fcntl(fd, F_GETFL);
-        if (flags < 0 || ((flags & O_NONBLOCK) && ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0)) {
-            ::close(fd);
-            continue;
-        }
+        int fd = accept_client(listener, stop_);
+        if (fd < 0) break;
         set_socket_nosigpipe(fd, /*tcp=*/true);
         {
             std::lock_guard<std::mutex> lock(conn_mutex_);
@@ -1891,7 +1876,8 @@ void Ss2022Inbound::serve_udp() {
     while (!stopping_.load() && !state->stopping.load()) {
         int ufd = state->udp_fd;
         if (ufd < 0) break;
-        pollfd fds[] = {{ufd, POLLIN, 0}, {stop_pipe_[0], POLLIN, 0}};
+        // A transient UDP POLLERR still needs recvfrom to consume the error.
+        pollfd fds[] = {{ufd, POLLIN, 0}, {stop_.fd(), POLLIN, 0}};
         int pr = ::poll(fds, 2, 200);
         if (pr > 0 && (fds[1].revents || stopping_.load())) break;
         if (pr < 0) {

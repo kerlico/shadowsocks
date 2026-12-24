@@ -4,6 +4,7 @@
 /// single-user & multi-user EIH) and landing client dialer.
 
 #include "kerlico/core/domain.hpp"
+#include "kerlico/core/listener.hpp"
 #include "kerlico/dns/dns.hpp"
 #include "kerlico/outbound/outbound.hpp"
 #include "ss2022.hpp"
@@ -85,7 +86,7 @@ private:
 
     std::atomic<int> classic_drain_timeout_ms_{15'000};
 
-    int stop_pipe_[2]{-1, -1};
+    StopPipe stop_;
     std::atomic<int> listen_fd_{-1};
     std::thread accept_thread_;
 

@@ -116,7 +116,7 @@ Both TCP directions open whole records directly into the caller's buffer when it
 
 UDP decoding returns a view into receiver scratch. The inbound checks authentication, timestamp and replay as applicable before handing the payload to a target. Under the target mutex, a waiting SDK reader receives one datagram directly. Further arrivals own their queued bytes before scratch is reused, with the existing limits of 256 packets and 256 KiB per target. The internal lookup key ends in a two-byte port. SIP022 AES header processing retains one BoringSSL key schedule per direction per thread and clears it on key change or thread exit. Classic packets still derive independent subkeys from fresh salts.
 
-Both listeners poll the same stop pipe. On teardown, closing its write end wakes both threads even if the platform cannot shut down a listening socket. The TCP listener is nonblocking and accepted streams use blocking I/O. The listener closes after the accept thread exits. UDP closes after the receiver and reply workers exit. Workers signal completion under the lifetime mutex.
+Both listeners poll the same SDK `StopPipe`. On teardown, signalling the pipe wakes both threads even if the platform cannot shut down a listening socket. The TCP listener is nonblocking and accepted streams use blocking I/O. The listener closes after the accept thread exits. UDP closes after the receiver and reply workers exit. Workers signal completion under the lifetime mutex.
 
 ## 7. Configuration
 
