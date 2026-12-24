@@ -749,7 +749,6 @@ public:
           request_salt_(std::move(request_salt)),
           up_counter_(pending_classic_addr.empty() ? 2 : 0),
           classic_header_sent_(pending_classic_addr.empty()),
-          classic_header_sent_atomic_(pending_classic_addr.empty()),
           pending_classic_addr_(std::move(pending_classic_addr)),
           tx_buf_(32 + kSealedLenSize + max_chunk(method) + kAeadTagLen),
           wire_rx_(method) {
@@ -757,15 +756,8 @@ public:
     }
 
     ~Ss2022TcpLandingStream() override {
-        {
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            closing_ = true;
-        }
-        tx_init_cv_.notify_all();
-        if (fd_ >= 0) {
-            ::shutdown(fd_, SHUT_RDWR);
-            ::close(fd_);
-        }
+        abort();
+        if (fd_ >= 0) ::close(fd_);
     }
 
     size_t read(uint8_t* buffer, size_t capacity) override {
@@ -776,8 +768,8 @@ public:
         // like SSH/SMTP/MySQL), wait up to 50ms for a client write() to coalesce
         // SOCKS5_ADDR || first_payload; if none arrives, flush SOCKS5_ADDR alone so
         // server-first banners never deadlock.
-        if (!classic_header_sent_atomic_.load(std::memory_order_acquire)) {
-            std::unique_lock<std::mutex> lock(tx_mutex_);
+        if (!classic_header_sent_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(header_mutex_);
             if (!classic_header_sent_ && !closing_) {
                 tx_init_cv_.wait_for(lock, std::chrono::milliseconds(50),
                                      [this] { return classic_header_sent_ || closing_; });
@@ -788,6 +780,7 @@ public:
                     }
                 }
             }
+            if (closing_) return 0;
         }
 
         for (;;) {
@@ -910,11 +903,12 @@ public:
         if (length == 0) return 0;
         std::unique_lock<std::mutex> lock(tx_mutex_);
         size_t offset = 0;
-        if (!classic_header_sent_) {
-            if (!flush_classic_header_locked(data, length, offset)) {
+        if (!classic_header_sent_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> init(header_mutex_);
+            if (closing_ || (!classic_header_sent_ &&
+                             !flush_classic_header_locked(data, length, offset))) {
                 throw OpenError(OpenError::Kind::Transport);
             }
-            tx_init_cv_.notify_all();
         }
         while (offset < length) {
             size_t slice_len = std::min(length - offset, max_chunk(method_));
@@ -938,27 +932,35 @@ public:
     void close_write() override {
         {
             std::lock_guard<std::mutex> lock(tx_mutex_);
-            if (!classic_header_sent_) {
+            std::lock_guard<std::mutex> init(header_mutex_);
+            if (!classic_header_sent_ && !closing_) {
                 size_t unused = 0;
                 (void)flush_classic_header_locked(nullptr, 0, unused);
             }
         }
-        tx_init_cv_.notify_all();
         if (fd_ >= 0) ::shutdown(fd_, SHUT_WR);
     }
 
     void abort() override {
-        {
-            std::lock_guard<std::mutex> lock(tx_mutex_);
-            closing_ = true;
-        }
-        tx_init_cv_.notify_all();
         if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
+        std::lock_guard<std::mutex> init(header_mutex_);
+        closing_ = true;
+        tx_init_cv_.notify_all();
     }
 
 private:
     bool flush_classic_header_locked(const uint8_t* payload, size_t payload_len,
                                      size_t& payload_consumed) {
+        // Only the first record needs this mutex. A waiting reader must be
+        // able to drain replies while the rest of a large write blocks.
+        const bool sent = send_classic_header(payload, payload_len, payload_consumed);
+        if (sent) classic_header_sent_.store(true, std::memory_order_release);
+        else closing_ = true;
+        tx_init_cv_.notify_all();
+        return sent;
+    }
+
+    bool send_classic_header(const uint8_t* payload, size_t payload_len, size_t& payload_consumed) {
         payload_consumed = 0;
         const size_t addr_len = pending_classic_addr_.size();
         const size_t take =
@@ -985,8 +987,6 @@ private:
         }
         wpos += chunk0_len + kAeadTagLen;
         up_counter_ = 2;
-        classic_header_sent_ = true;
-        classic_header_sent_atomic_.store(true, std::memory_order_release);
         pending_classic_addr_.clear();
         payload_consumed = take;
         return write_all(fd_, tx_buf_.data(), wpos);
@@ -997,13 +997,13 @@ private:
     std::vector<uint8_t> user_key_;
     std::vector<uint8_t> request_salt_;
     std::mutex tx_mutex_;
+    std::mutex header_mutex_;
     std::condition_variable tx_init_cv_;
     std::optional<AeadCipher> up_;
     std::optional<AeadCipher> down_;
     uint64_t up_counter_{2};
     uint64_t down_counter_{0};
-    bool classic_header_sent_{true};
-    std::atomic<bool> classic_header_sent_atomic_{true};
+    std::atomic<bool> classic_header_sent_{true};
     bool closing_{false};
     std::vector<uint8_t> pending_classic_addr_;
     bool response_header_read_{false};

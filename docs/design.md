@@ -112,7 +112,7 @@ flowchart LR
     SEAL --> TX["Contiguous wire slab"]
 ```
 
-Both TCP directions open whole records directly into the caller's buffer when it fits. A short read keeps the authenticated remainder in the receive slab. Reads and sniffing drain it before a refill can move the bytes. The classic landing seals its target address and first payload as one record without assembling a temporary plaintext. Failed classic handshakes drain until EOF or the handshake deadline.
+Both TCP directions open whole records directly into the caller's buffer when it fits. A short read keeps the authenticated remainder in the receive slab. Reads and sniffing drain it before a refill can move the bytes. The classic landing seals its target address and first payload as one record without assembling a temporary plaintext. A dedicated mutex serializes the first record with the 50 ms address-only fallback. The reader can drain replies after that record even when a large write blocks. Failed classic handshakes drain until EOF or the handshake deadline.
 
 UDP decoding returns a view into receiver scratch. The inbound checks authentication, timestamp and replay as applicable before handing the payload to a target. Under the target mutex, a waiting SDK reader receives one datagram directly. Further arrivals own their queued bytes before scratch is reused, with the existing limits of 256 packets and 256 KiB per target. The internal lookup key ends in a two-byte port. SIP022 AES header processing retains one BoringSSL key schedule per direction per thread and clears it on key change or thread exit. Classic packets still derive independent subkeys from fresh salts.
 

@@ -566,6 +566,30 @@ int main() {
             assert(elapsed_ms < 200);
         }
 
+        // Start the reader during classic coalescing, then exceed loopback's
+        // socket windows in one write. The echo must drain concurrently.
+        {
+            auto dial = make_ss2022_landing(
+                {"127.0.0.1", tcp_in.bound_port(), "aes-256-gcm", "alice-secret-pw", nullptr});
+            auto s = dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            assert(s);
+            std::vector<uint8_t> data(32 * 1024 * 1024);
+            for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 131 + 7);
+            std::thread writer([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                assert(s->write(data.data(), data.size()) == data.size());
+                s->close_write();
+            });
+            uint8_t buf[16384];
+            for (size_t offset = 0; offset < data.size();) {
+                const size_t n = s->read(buf, sizeof(buf));
+                assert(n > 0 && n <= data.size() - offset);
+                assert(std::memcmp(data.data() + offset, buf, n) == 0);
+                offset += n;
+            }
+            writer.join();
+        }
+
         // Fix 2a: Classic SS landing MUST coalesce SOCKS5_ADDR + first payload into chunk 0
         // (single first wire packet rather than isolated address-only packet).
         {
