@@ -3,9 +3,9 @@
 /// Shadowsocks 2022 (SIP022 AEAD-2022) inbound node (TCP & UDP, IPv4 & IPv6,
 /// single-user & multi-user EIH) and landing client dialer.
 
-#include "../../core/domain.hpp"
-#include "../../dns/dns.hpp"
-#include "../../outbound/outbound.hpp"
+#include "kerlico/core/domain.hpp"
+#include "kerlico/dns/dns.hpp"
+#include "kerlico/outbound/outbound.hpp"
 #include "ss2022.hpp"
 
 #include <array>

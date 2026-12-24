@@ -1,6 +1,6 @@
 #include "inbound.hpp"
-#include "../../core/fast_containers.hpp"
-#include "../../core/socket_tune.hpp"
+#include "kerlico/core/fast_containers.hpp"
+#include "kerlico/core/socket_tune.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>

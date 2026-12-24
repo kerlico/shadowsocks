@@ -1,0 +1,18 @@
+{
+  "inbounds": [
+    {
+      "tag": "ss2022-in",
+      "protocol": "ss2022",
+      "listen": "0.0.0.0",
+      "port": 8388,
+      "settings": { "method": "2022-blake3-aes-128-gcm", "password": "REPLACE_WITH_BASE64_KEY" }
+    },
+    {
+      "tag": "ss-classic-in",
+      "protocol": "shadowsocks",
+      "listen": "0.0.0.0",
+      "port": 8389,
+      "settings": { "method": "aes-256-gcm", "password": "REPLACE_ME" }
+    }
+  ]
+}

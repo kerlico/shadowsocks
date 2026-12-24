@@ -1,0 +1,135 @@
+# Shadowsocks Design
+
+- Repository: `kerlico/shadowsocks` (module `shadowsocks`, config aliases `ss2022`, `ss`, `shadowsocks`)
+- Role: server inbound (TCP + UDP) and landing dialer
+- Interoperability: shadowsocks-rust SIP022 (2022 edition) and SIP004 classic AEAD
+- Upstream design: [kerlico/kerlico docs/architecture.md](https://github.com/kerlico/kerlico/blob/main/docs/architecture.md)
+
+## 1. Scope
+
+**Supported inbound**
+
+| Group | Methods |
+|---|---|
+| `ss2022` (SIP022) | `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` |
+| `ss` / `shadowsocks` (classic AEAD, SIP004) | `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305` |
+
+Both over TCP and UDP. Multi-user EIH (`iPSK:uPSK` keys plus a `serverKey`) is supported on `ss2022` nodes.
+A node configured as `ss2022` rejects classic methods at startup.
+
+**Supported landing**: the same method families via `make_ss2022_landing`.
+**Not supported**: stream ciphers (RC4-MD5, `aes-256-cfb`, …), `ssr`, and the legacy `table` mode.
+
+## 2. Interoperability
+
+The reference is shadowsocks-rust (SIP022 / SIP004). `tests/ss2022.cpp` checks the crypto against the official formulas: key decoding (hex, base64, `iPSK:uPSK`), subkey derivation, the official 12-byte little-endian counter nonce, and the TCP/UDP packet codecs. `tests/inbound.cpp` and `tests/landing.cpp` run hand-rolled official wire-format clients against the inbound and the landing.
+
+## 3. Architecture
+
+```mermaid
+flowchart TB
+    CLI["external shadowsocks client"]
+    subgraph IN["src/inbound.cpp · Ss2022Inbound"]
+        TCP["TCP listener: salt + length-prefixed<br/>AEAD chunks, timestamp window"]
+        UDP["UDP listener: per-session state,<br/>EIH header, nonce window"]
+        KEYS["per-user key table<br/>(blake3 + iPSK server key)"]
+    end
+    CRYPT["src/ss2022.cpp · crypto + codec"]
+    B3["third_party/blake3<br/>(Apache-2.0)"]
+    OUT["kerlico-outbound (SDK)"]
+    LAND["make_ss2022_landing"]
+    RMT["remote shadowsocks server"]
+    CLI --> TCP & UDP
+    TCP & UDP --> KEYS --> CRYPT
+    CRYPT --> B3
+    TCP -- "Handoff" --> OUT
+    UDP -- "Handoff per session" --> OUT
+    OUT --> LAND --> RMT
+```
+
+| File | Role |
+|---|---|
+| `src/ss2022.cpp/.hpp` | methods, key / subkey derivation (BLAKE3), AEAD frame codec, TCP request parsing, UDP packet codecs (`kerlico::ss2022`) |
+| `src/inbound.cpp/.hpp` | `Ss2022Inbound`: TCP + UDP listeners, salt/nonce handling, replay filters, user table, and `make_ss2022_landing` |
+| `src/module.cpp` | `kerlico::modules::shadowsocks()`: JSON → inbound / landing |
+| `third_party/blake3` | official BLAKE3 C reference (Apache-2.0), SIMD selected per architecture |
+
+## 4. Wire format
+
+TCP: per-direction random salt, then chunks `[encrypted length BE u16][len tag][encrypted payload][payload tag]`. The first payload starts with `[salt-derived-subkey AEAD over][unix time BE u64][length u16][ATYP target][initial data]`. Timestamps outside the window are dropped.
+
+UDP: `[salt][AEAD over[timestamp][length][ATYP target][payload]]`, with session identity derived from `(source address, salt)`; EIH prepends `[PSK id u8][encrypted identity]` per user when a server key is set.
+
+## 5. Handshake and session lifecycle
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant I as Ss2022Inbound
+    participant O as Outbound
+    participant T as target
+    C->>I: salt + first chunk
+    I->>I: derive subkey (BLAKE3), check timestamp window
+    I->>I: authenticate user key (or EIH identity)
+    alt valid
+        I->>O: Handoff(tag, user, target, stream)
+        O->>T: dial
+        loop chunks
+            C->>I: length + payload (AEAD)
+            I-->>C: relayed replies (server salt)
+        end
+    else stale timestamp or bad key
+        I-->>C: drop (no reply)
+    end
+```
+
+```mermaid
+stateDiagram-v2
+    [*] → FirstChunk
+    FirstChunk → Authenticated : subkey ok, timestamp ok, key ok
+    FirstChunk → Dropped : any check fails
+    Authenticated → Relaying
+    Relaying → Relaying : session-id changes on salt change
+    Relaying → [*] : connection closes
+```
+
+## 6. Data plane
+
+The TCP inbound decrypts in place in the receive buffer and hands the flow to `kerlico-outbound`; multi-chunk streams avoid copies on the request path (see [optimization.md §2](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md)). UDP keeps per-session state with sticky outbound choice (`architecture.md` §4.3). A classic-mode TCP session that never authenticates is drained with a timeout instead of holding resources.
+
+## 7. Configuration
+
+Inbound `settings` (`src/module.cpp`):
+
+| Key | Type | Default | Alias | Notes |
+|---|---|---|---|---|
+| `method` | string | required | — | one of the methods above |
+| `transport` | string | `"tcp"` | `network` | `tcp` or `udp` |
+| `serverKey` | string | — | `password` in single-user mode | base64 iPSK for EIH |
+
+Per-user fields: `email`, `password` (alias `pass`, or `key`), base64 / hex raw key, or `iPSK:uPSK` for EIH users.
+
+Landing `settings`:
+
+| Key | Type | Default | Alias | Notes |
+|---|---|---|---|---|
+| `method` | string | required | — | |
+| `password` | string | required | `key` | |
+
+## 8. Security notes
+
+- Replay protection: timestamp window on the first chunk, per-salt session identity on UDP, and a classic-salt bloom filter on TCP. Failures drop silently — no distinguishable error replies.
+- `ss2022` nodes refuse classic methods at startup rather than silently downgrading.
+- Keys and `serverKey` never appear in logs, the API or error messages.
+
+## 9. Testing
+
+| Test | Covers |
+|---|---|
+| `ss2022` | method parsing, subkey / identity-subkey derivation, AEAD roundtrip with the official nonce, key decoding (hex / base64 / `iPSK:uPSK`), TCP header parsing, UDP codecs (AES-GCM, EIH, XChaCha20) |
+| `ss2022_inbound` | end-to-end with a hand-rolled SIP022 client: relay through an echo, stale timestamp and bad key rejected |
+| `ss2022_landing` | inbound ↔ landing over all 3 SIP022 ciphers, TCP multi-chunk and partial reads, domain ATYP preservation, UDP, multi-user EIH, IPv6, multi-landing failover |
+
+## 10. Performance
+
+See [optimization.md](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md): §1.1 subkey factoring (invariant caching), §2.2 in-place decrypt + `writev`, and §7.3 for the verification discipline and measured-baseline method.

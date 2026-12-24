@@ -1,22 +1,31 @@
-add_library(kerlico-ss2022 STATIC
-  ss2022.cpp
-  inbound.cpp
-)
-target_link_libraries(kerlico-ss2022
-  PUBLIC kerlico-blake3
-  PRIVATE kerlico-crypto pthread PUBLIC kerlico-outbound)
-target_include_directories(kerlico-ss2022
-  PUBLIC ${CMAKE_SOURCE_DIR}/third_party/boringssl/include
-  PUBLIC ${CMAKE_SOURCE_DIR}/src)
+# kerlico/shadowsocks — builds standalone (top level) or as a submodule of kerlico/kerlico.
+cmake_minimum_required(VERSION 3.21)
+project(kerlico-shadowsocks LANGUAGES C CXX)
 
-add_executable(ss2022_tests tests/ss2022.cpp)
-target_link_libraries(ss2022_tests PRIVATE kerlico-ss2022 kerlico-crypto)
-add_test(NAME ss2022 COMMAND ss2022_tests)
+if(PROJECT_IS_TOP_LEVEL)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/KerlicoSdk.cmake)
+endif()
+option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
-add_executable(ss2022_inbound_tests tests/inbound.cpp)
-target_link_libraries(ss2022_inbound_tests PRIVATE kerlico-ss2022 kerlico-crypto kerlico-outbound)
-add_test(NAME ss2022_inbound COMMAND ss2022_inbound_tests)
+if(NOT TARGET kerlico-blake3)
+  add_subdirectory(third_party/blake3)
+endif()
+add_library(kerlico-shadowsocks STATIC
+  src/ss2022.cpp
+  src/inbound.cpp
+  src/module.cpp)
+target_include_directories(kerlico-shadowsocks PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(kerlico-shadowsocks PUBLIC kerlico-module kerlico-blake3 PRIVATE kerlico-crypto pthread)
+kerlico_add_protocol(NAME shadowsocks TARGET kerlico-shadowsocks)
 
-add_executable(ss2022_landing_tests tests/landing.cpp)
-target_link_libraries(ss2022_landing_tests PRIVATE kerlico-ss2022 kerlico-crypto kerlico-outbound)
-add_test(NAME ss2022_landing COMMAND ss2022_landing_tests)
+if(PROJECT_IS_TOP_LEVEL)
+  # Single-protocol server: same config format as kerlico-server.
+  kerlico_add_module_registry()
+  kerlico_add_server_executable(kerlico-shadowsocks-server)
+endif()
+
+if(KERLICO_BUILD_TESTS)
+  kerlico_add_test(ss2022 SOURCES tests/ss2022.cpp LIBS kerlico-shadowsocks kerlico-crypto)
+  kerlico_add_test(ss2022_inbound SOURCES tests/inbound.cpp LIBS kerlico-shadowsocks kerlico-crypto)
+  kerlico_add_test(ss2022_landing SOURCES tests/landing.cpp LIBS kerlico-shadowsocks kerlico-crypto)
+endif()

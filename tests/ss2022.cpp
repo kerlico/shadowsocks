@@ -4,7 +4,7 @@
 // 12-byte little-endian counter nonce, key decoding (hex, base64, iPSK:uPSK),
 // TCP header/request parsing, and UDP packet codecs (AES-GCM, EIH, XChaCha20).
 
-#include "../ss2022.hpp"
+#include "ss2022.hpp"
 
 #include <openssl/aead.h>
 

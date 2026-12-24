@@ -2,8 +2,8 @@
 // official wire format) talks to the inbound node, relays through a TCP
 // echo, and a stale timestamp or bad key is rejected.
 
-#include "../inbound.hpp"
-#include "../ss2022.hpp"
+#include "inbound.hpp"
+#include "ss2022.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>

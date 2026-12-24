@@ -9,8 +9,8 @@
 // - IPv6 (`::1`, IPV6_V6ONLY=1) over both TCP and UDP
 // - Multi-landing failover on dead port via Outbound.
 
-#include "../inbound.hpp"
-#include "../ss2022.hpp"
+#include "inbound.hpp"
+#include "ss2022.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
