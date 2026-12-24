@@ -1295,53 +1295,41 @@ bool Ss2022Inbound::listen(const std::string& address, uint16_t port, Transport 
     int family = 0;
     if (!parse_ip_sockaddr(address, port, ss, ss_len, family)) return false;
 
-    if (!stop_.open()) return false;
-    if (transport == Transport::Tcp) {
-        if (listen_fd_ >= 0) return false;
-        int fd = ::socket(family, SOCK_STREAM, 0);
-        if (fd < 0) return false;
-        int yes = 1;
-        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        if (family == AF_INET6) {
-            if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) {
-                ::close(fd);
-                return false;
-            }
-        }
-        if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
-            ::listen(fd, 64) < 0) {
-            ::close(fd);
-            return false;
-        }
-        if (!prepare_listener(fd)) {
-            ::close(fd);
-            return false;
-        }
-        listen_fd_ = fd;
-        accept_thread_ = std::thread([this]() { serve(); });
-        return true;
-    }
-
-    // Transport::Udp
-    if (udp_state_ && udp_state_->udp_fd >= 0) return false;
-    int fd = ::socket(family, SOCK_DGRAM, 0);
+    const bool tcp = transport == Transport::Tcp;
+    if (tcp ? listen_fd_ >= 0 : udp_state_ != nullptr) return false;
+    // Allocate before opening any descriptors. Only a successful thread
+    // launch transfers ownership of the socket to this inbound.
+    auto state = tcp ? nullptr : std::make_shared<UdpState>();
+    const int fd = ::socket(family, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
     if (fd < 0) return false;
-    set_socket_nosigpipe(fd, /*tcp=*/false);
+    if (!tcp) set_socket_nosigpipe(fd, /*tcp=*/false);
     int yes = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    if (family == AF_INET6) {
-        if (::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) {
-            ::close(fd);
-            return false;
-        }
-    }
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0) {
+    if ((family == AF_INET6 &&
+         ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes)) < 0) ||
+        ::bind(fd, reinterpret_cast<const sockaddr*>(&ss), ss_len) < 0 ||
+        (tcp && (::listen(fd, 64) < 0 || !prepare_listener(fd))) || !stop_.open()) {
         ::close(fd);
         return false;
     }
-    udp_state_ = std::make_shared<UdpState>();
-    udp_state_->udp_fd = fd;
-    udp_thread_ = std::thread([this]() { serve_udp(); });
+    try {
+        if (tcp) {
+            listen_fd_ = fd;
+            if (before_thread_start_) before_thread_start_();
+            accept_thread_ = std::thread([this] { serve(); });
+        } else {
+            state->udp_fd = fd;
+            udp_state_ = std::move(state);
+            if (before_thread_start_) before_thread_start_();
+            udp_thread_ = std::thread([this] { serve_udp(); });
+        }
+    } catch (...) {
+        if (tcp) listen_fd_ = -1;
+        else udp_state_.reset();
+        ::close(fd);
+        if (!accept_thread_.joinable() && !udp_thread_.joinable()) stop_.reset();
+        return false;
+    }
     return true;
 }
 
@@ -1416,29 +1404,38 @@ bool Ss2022Inbound::remove_user(const std::string& email) {
     return removed;
 }
 
+template <typename Fn>
+bool Ss2022Inbound::start_worker(int fd, Fn&& task) {
+    // Registration and launch are one transaction. A worker cannot retire
+    // under conn_mutex_ before the count has been published.
+    std::lock_guard<std::mutex> lock(conn_mutex_);
+    if (stopping_.load()) return false;
+    try {
+        if (fd >= 0) active_fds_.insert(fd);
+        if (before_thread_start_) before_thread_start_();
+        spawn_detached_worker([this, task = std::forward<Fn>(task)]() mutable {
+            task();
+            // TCP untracks before close. A new connection may already own
+            // the same fd number by the time the task returns.
+            std::lock_guard<std::mutex> done(conn_mutex_);
+            --active_workers_;
+            conn_cv_.notify_all();
+        });
+    } catch (...) {
+        if (fd >= 0) active_fds_.erase(fd);
+        return false;
+    }
+    ++active_workers_;
+    return true;
+}
+
 void Ss2022Inbound::serve() {
     const int listener = listen_fd_.load();
     while (!stopping_.load()) {
         int fd = accept_client(listener, stop_);
         if (fd < 0) break;
         set_socket_nosigpipe(fd, /*tcp=*/true);
-        {
-            std::lock_guard<std::mutex> lock(conn_mutex_);
-            if (stopping_.load()) {
-                ::close(fd);
-                break;
-            }
-            active_fds_.insert(fd);
-            ++active_workers_;
-        }
-        spawn_detached_worker([this, fd]() {
-            handle_connection(fd);
-            // handle_connection untracks before close. A new connection may
-            // already own the same fd number by the time it returns.
-            std::lock_guard<std::mutex> lock(conn_mutex_);
-            --active_workers_;
-            conn_cv_.notify_all();
-        });
+        if (!start_worker(fd, [this, fd] { handle_connection(fd); })) ::close(fd);
     }
 }
 
@@ -2140,31 +2137,23 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                 ::sendto(state->udp_fd, reply_wire.data(), reply_wire.size(), send_flags(),
                          reinterpret_cast<const sockaddr*>(&peer_copy), peer_len_copy);
             });
-            session->targets.emplace(target_key, stream);
-
-            {
-                std::lock_guard<std::mutex> wlock(conn_mutex_);
-                if (stopping_.load() || state->stopping.load()) return;
-                ++active_workers_;
-            }
             Handoff flow{tag_, session->email,
                          Destination{parsed->host, parsed->port, Transport::Udp}, stream};
-            spawn_detached_worker([this, state, session, flow = std::move(flow),
-                                   target_key = std::move(target_key)]() mutable {
+            auto it = session->targets.emplace(target_key, stream).first;
+            auto task = [this, state, session, flow = std::move(flow),
+                         target_key = std::move(target_key)]() mutable {
                 if (!state->stopping.load()) {
                     std::vector<Rule> no_rules;
                     outbound_.dispatch(std::move(flow), no_rules, OutboundChoice::Default,
                                        stats_, std::nullopt);
                 }
-                {
-                    std::lock_guard<std::mutex> cl(session->mutex);
-                    auto erase_it = session->targets.find(target_key);
-                    if (erase_it != session->targets.end()) session->targets.erase(erase_it);
-                }
-                std::lock_guard<std::mutex> wlock(conn_mutex_);
-                --active_workers_;
-                conn_cv_.notify_all();
-            });
+                std::lock_guard<std::mutex> cl(session->mutex);
+                session->targets.erase(target_key);
+            };
+            if (!start_worker(-1, std::move(task))) {
+                session->targets.erase(it);
+                return;
+            }
         } else {
             stream = tit->second;
         }
