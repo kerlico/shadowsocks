@@ -321,6 +321,20 @@ void test_cipher_tcp_and_udp(const std::string& method, const std::string& key_b
         }
         assert(received == std::string(65536, 'b'));
         stream->close_write();
+
+        // Drain the first maximum-size response and a following frame through
+        // tiny application reads after the sender has half-closed.
+        auto partial = dial(Destination{"target.ss2022.test", tcp_echo, Transport::Tcp});
+        assert(partial && partial->write(&request, 1) == 1);
+        partial->close_write();
+        uint8_t buf[113];
+        size_t total = 0;
+        while (size_t n = partial->read(buf, sizeof(buf))) {
+            assert(n <= sizeof(buf));
+            for (size_t i = 0; i < n; ++i) assert(buf[i] == 'b');
+            total += n;
+        }
+        assert(total == 65536);
     }
 
     // UDP: multiple datagrams on the same session.

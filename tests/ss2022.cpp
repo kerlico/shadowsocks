@@ -70,6 +70,17 @@ int main() {
             assert(parse_password_keys(cm, "classic-test-pw!", mkey, unused_id));
             assert(mkey.size() == cm.key_size && unused_id.empty());
 
+            // A split at the IPv4 address boundary must not change the wire bytes.
+            AeadCipher cipher(cm.kind, mkey.data(), mkey.size());
+            for (size_t n : {7u, 8u, 23u, 16383u}) {
+                std::vector<uint8_t> plain(n, 0x53), expected(n + 16), actual(n + 16);
+                plain[6] = 1;
+                assert(cipher.seal_to(n, plain.data(), n, nullptr, 0, expected.data()));
+                assert(cipher.seal_pair_to(n, plain.data(), 7, plain.data() + 7, n - 7,
+                                           actual.data()));
+                assert(actual == expected);
+            }
+
             const uint8_t msg[] = "classic-ss-udp-ok";
             std::vector<uint8_t> wire, scratch;
             assert(seal_classic_udp_packet(cm, mkey, "example.com", 5353, msg, sizeof(msg) - 1,

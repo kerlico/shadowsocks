@@ -95,7 +95,18 @@ stateDiagram-v2
 
 ## 6. Data plane
 
-The TCP inbound decrypts in place in the receive buffer and hands the flow to `kerlico-outbound`; multi-chunk streams avoid copies on the request path (see [optimization.md §2](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md)). UDP keeps per-session state with sticky outbound choice (`architecture.md` §4.3). A classic-mode TCP session that never authenticates is drained with a timeout instead of holding resources.
+```mermaid
+flowchart LR
+    RX["Wire slab"] --> AUTH["Open authenticated payload"]
+    AUTH -->|Fits| DEST["Caller buffer"]
+    AUTH -->|Short read| PIN["In-place plaintext and tag"]
+    PIN -->|Drain before refill| DEST
+    ADDR["Classic target address"] --> SEAL["BoringSSL sealv"]
+    DATA["First payload"] --> SEAL
+    SEAL --> TX["Contiguous wire slab"]
+```
+
+Both TCP directions open whole records directly into the caller's buffer when it fits. A short read keeps the authenticated remainder in the receive slab. Reads and sniffing drain it before a refill can move the bytes. The classic landing seals its target address and first payload as one record without assembling a temporary plaintext. Failed classic handshakes drain until EOF or the handshake deadline.
 
 Both listeners poll the same stop pipe. On teardown, closing its write end wakes both threads even if the platform cannot shut down a listening socket. The TCP listener is nonblocking and accepted streams use blocking I/O. The listener closes after the accept thread exits. UDP closes after the receiver and reply workers exit. Workers signal completion under the lifetime mutex.
 

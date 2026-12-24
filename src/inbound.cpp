@@ -280,6 +280,7 @@ struct WireRxBuffer {
     AlignedRawBuf buf;
     size_t pos{0};
     size_t len{0};
+    size_t pending_plain{0};
 
     explicit WireRxBuffer(const Method& method)
         : buf(method.is_classic() ? 32 * 1024 : max_chunk(method) + kMaxResponseOverhead) {}
@@ -301,6 +302,29 @@ struct WireRxBuffer {
             pos = 0;
             len = 0;
         }
+    }
+
+    // A short read pins the authenticated plaintext and its trailing tag in
+    // the wire slab. Drain it before any further receive or compaction.
+    size_t drain(uint8_t* dst, size_t capacity) {
+        const size_t n = std::min(pending_plain, capacity);
+        std::memcpy(dst, data(), n);
+        pending_plain -= n;
+        consume(n + (pending_plain == 0 ? kAeadTagLen : 0));
+        return n;
+    }
+
+    size_t open_payload(const AeadCipher& cipher, uint64_t counter, size_t length,
+                        uint8_t* dst, size_t capacity) {
+        const size_t sealed = length + kAeadTagLen;
+        uint8_t* out = capacity >= length ? dst : buf.data() + pos;
+        if (!cipher.open_to(counter, data(), sealed, nullptr, 0, out)) return 0;
+        if (capacity >= length) {
+            consume(sealed);
+            return length;
+        }
+        pending_plain = length;
+        return drain(dst, capacity);
     }
 
     // Append in place unless this frame would straddle the end of the slab.
@@ -410,8 +434,7 @@ public:
           up_counter_(initial_up_counter),
           tx_buf_(max_chunk(method) + kMaxResponseOverhead),
           wire_rx_(method),
-          read_buf_(std::move(initial_data)),
-          read_len_(read_buf_.size()) {
+          initial_data_(std::move(initial_data)) {
         if (wire_leftover != nullptr && wire_leftover_len > 0) {
             wire_rx_.seed(wire_leftover, wire_leftover_len);
         }
@@ -433,16 +456,14 @@ public:
 
     size_t read(uint8_t* buffer, size_t capacity) override {
         if (capacity == 0) return 0;
-        if (read_pos_ < read_len_) {
-            size_t n = std::min(capacity, read_len_ - read_pos_);
-            std::memcpy(buffer, read_buf_.data() + read_pos_, n);
-            read_pos_ += n;
-            if (read_pos_ == read_len_) {
-                read_pos_ = 0;
-                read_len_ = 0;
-            }
+        if (initial_pos_ < initial_data_.size()) {
+            const size_t n = std::min(capacity, initial_data_.size() - initial_pos_);
+            std::memcpy(buffer, initial_data_.data() + initial_pos_, n);
+            initial_pos_ += n;
+            if (initial_pos_ == initial_data_.size()) std::vector<uint8_t>().swap(initial_data_);
             return n;
         }
+        if (wire_rx_.pending_plain) return wire_rx_.drain(buffer, capacity);
 
         bool clean_eof = false;
         if (!wire_rx_.ensure(fd_, kSealedLenSize, clean_eof, &last_io_sec_,
@@ -466,30 +487,9 @@ public:
             return 0;
         }
 
-        // Fast path: decrypt directly into caller's buffer with zero extra memcpy or allocation.
-        if (capacity >= chunk_len) {
-            if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0, buffer)) {
-                return 0;
-            }
-            wire_rx_.consume(sealed_chunk_len);
-            up_counter_ += 1;
-            return chunk_len;
-        }
-
-        if (read_buf_.size() < chunk_len) {
-            read_buf_.resize(chunk_len);
-        }
-        if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                          read_buf_.data())) {
-            return 0;
-        }
-        wire_rx_.consume(sealed_chunk_len);
-        up_counter_ += 1;
-
-        std::memcpy(buffer, read_buf_.data(), capacity);
-        read_pos_ = capacity;
-        read_len_ = chunk_len;
-        return capacity;
+        const size_t n = wire_rx_.open_payload(*up_, up_counter_, chunk_len, buffer, capacity);
+        if (n) ++up_counter_;
+        return n;
     }
 
     size_t write(const uint8_t* data, size_t length) override {
@@ -516,7 +516,7 @@ public:
 
     int64_t read_sniff(uint8_t* buffer, size_t capacity, int timeout_ms) override {
         if (capacity == 0) return 0;
-        if (read_pos_ < read_len_) {
+        if (initial_pos_ < initial_data_.size() || wire_rx_.pending_plain) {
             return static_cast<int64_t>(read(buffer, capacity));
         }
 
@@ -549,29 +549,9 @@ public:
         wire_rx_.consume(kSealedLenSize);
         up_counter_ += 1;
 
-        if (capacity >= chunk_len) {
-            if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0, buffer)) {
-                return 0;
-            }
-            wire_rx_.consume(sealed_chunk_len);
-            up_counter_ += 1;
-            return static_cast<int64_t>(chunk_len);
-        }
-
-        if (read_buf_.size() < chunk_len) {
-            read_buf_.resize(chunk_len);
-        }
-        if (!up_->open_to(up_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                          read_buf_.data())) {
-            return 0;
-        }
-        wire_rx_.consume(sealed_chunk_len);
-        up_counter_ += 1;
-
-        std::memcpy(buffer, read_buf_.data(), capacity);
-        read_pos_ = capacity;
-        read_len_ = chunk_len;
-        return static_cast<int64_t>(capacity);
+        const size_t n = wire_rx_.open_payload(*up_, up_counter_, chunk_len, buffer, capacity);
+        if (n) ++up_counter_;
+        return static_cast<int64_t>(n);
     }
 
 private:
@@ -649,9 +629,8 @@ private:
     bool header_sent_{false};
     AlignedRawBuf tx_buf_;
     WireRxBuffer wire_rx_;
-    std::vector<uint8_t> read_buf_;
-    size_t read_pos_{0};
-    size_t read_len_{0};
+    std::vector<uint8_t> initial_data_;
+    size_t initial_pos_{0};
     std::atomic<int64_t> last_io_sec_{now_steady_sec()};
 };
 
@@ -793,16 +772,7 @@ public:
         }
 
         for (;;) {
-            if (read_pos_ < read_len_) {
-                size_t n = std::min(capacity, read_len_ - read_pos_);
-                std::memcpy(buffer, read_buf_.data() + read_pos_, n);
-                read_pos_ += n;
-                if (read_pos_ == read_len_) {
-                    read_pos_ = 0;
-                    read_len_ = 0;
-                }
-                return n;
-            }
+            if (wire_rx_.pending_plain) return wire_rx_.drain(buffer, capacity);
 
             if (!response_header_read_) {
                 bool clean_eof = false;
@@ -879,26 +849,9 @@ public:
                     continue;
                 }
 
-                if (capacity >= first_len) {
-                    if (!down_->open_to(1, wire_rx_.data(), sealed_first_len, nullptr, 0, buffer)) {
-                        throw OpenError(OpenError::Kind::Transport);
-                    }
-                    wire_rx_.consume(sealed_first_len);
-                    return first_len;
-                }
-
-                if (read_buf_.size() < first_len) {
-                    read_buf_.resize(first_len);
-                }
-                if (!down_->open_to(1, wire_rx_.data(), sealed_first_len, nullptr, 0,
-                                    read_buf_.data())) {
-                    throw OpenError(OpenError::Kind::Transport);
-                }
-                wire_rx_.consume(sealed_first_len);
-                std::memcpy(buffer, read_buf_.data(), capacity);
-                read_pos_ = capacity;
-                read_len_ = first_len;
-                return capacity;
+                const size_t n = wire_rx_.open_payload(*down_, 1, first_len, buffer, capacity);
+                if (!n) throw OpenError(OpenError::Kind::Transport);
+                return n;
             }
 
             bool clean_eof = false;
@@ -927,31 +880,10 @@ public:
                 throw OpenError(OpenError::Kind::Transport);
             }
 
-            // Fast path: decrypt directly into caller's buffer with zero extra memcpy or alloc.
-            if (capacity >= chunk_len) {
-                if (!down_->open_to(down_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                                    buffer)) {
-                    throw OpenError(OpenError::Kind::Transport);
-                }
-                wire_rx_.consume(sealed_chunk_len);
-                down_counter_ += 1;
-                return chunk_len;
-            }
-
-            if (read_buf_.size() < chunk_len) {
-                read_buf_.resize(chunk_len);
-            }
-            if (!down_->open_to(down_counter_, wire_rx_.data(), sealed_chunk_len, nullptr, 0,
-                                read_buf_.data())) {
-                throw OpenError(OpenError::Kind::Transport);
-            }
-            wire_rx_.consume(sealed_chunk_len);
-            down_counter_ += 1;
-
-            std::memcpy(buffer, read_buf_.data(), capacity);
-            read_pos_ = capacity;
-            read_len_ = chunk_len;
-            return capacity;
+            const size_t n = wire_rx_.open_payload(*down_, down_counter_, chunk_len, buffer, capacity);
+            if (!n) throw OpenError(OpenError::Kind::Transport);
+            ++down_counter_;
+            return n;
         }
     }
 
@@ -1028,19 +960,9 @@ private:
         }
         wpos += kSealedLenSize;
 
-        if (take == 0) {
-            if (!up_->seal_to(1, pending_classic_addr_.data(), addr_len, nullptr, 0,
-                              tx_buf_.data() + wpos)) {
-                return false;
-            }
-        } else {
-            std::vector<uint8_t> chunk0_plain(chunk0_len);
-            std::memcpy(chunk0_plain.data(), pending_classic_addr_.data(), addr_len);
-            std::memcpy(chunk0_plain.data() + addr_len, payload, take);
-            if (!up_->seal_to(1, chunk0_plain.data(), chunk0_len, nullptr, 0,
-                              tx_buf_.data() + wpos)) {
-                return false;
-            }
+        if (!up_->seal_pair_to(1, pending_classic_addr_.data(), addr_len, payload, take,
+                               tx_buf_.data() + wpos)) {
+            return false;
         }
         wpos += chunk0_len + kAeadTagLen;
         up_counter_ = 2;
@@ -1068,9 +990,7 @@ private:
     bool response_header_read_{false};
     AlignedRawBuf tx_buf_;
     WireRxBuffer wire_rx_;
-    std::vector<uint8_t> read_buf_;
-    size_t read_pos_{0};
-    size_t read_len_{0};
+
     std::atomic<int64_t> last_io_sec_{now_steady_sec()};
 };
 

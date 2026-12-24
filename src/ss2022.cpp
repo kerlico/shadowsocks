@@ -596,6 +596,19 @@ bool AeadCipher::seal_to(uint64_t counter, const uint8_t* plaintext, size_t leng
            out_length == length + 16;
 }
 
+bool AeadCipher::seal_pair_to(uint64_t counter, const uint8_t* prefix, size_t prefix_len,
+                              const uint8_t* payload, size_t payload_len, uint8_t* out) const {
+    if (!payload_len) return seal_to(counter, prefix, prefix_len, nullptr, 0, out);
+    const auto* impl = std::launder(reinterpret_cast<const AeadCtxHolder*>(storage_));
+    if (!impl->ok || !prefix || !payload || !out) return false;
+    uint8_t nonce[12];
+    nonce_of(counter, nonce);
+    CRYPTO_IOVEC pieces[] = {{out, prefix, prefix_len}, {out + prefix_len, payload, payload_len}};
+    size_t tag_len = 0;
+    return EVP_AEAD_CTX_sealv(&impl->ctx, pieces, 2, out + prefix_len + payload_len, &tag_len,
+                              16, nonce, sizeof(nonce), nullptr, 0) == 1 && tag_len == 16;
+}
+
 bool AeadCipher::open_to(uint64_t counter, const uint8_t* ciphertext, size_t length,
                          const uint8_t* additional, size_t additional_length,
                          uint8_t* out) const {

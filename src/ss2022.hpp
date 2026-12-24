@@ -137,6 +137,10 @@ public:
                  const uint8_t* additional, size_t additional_length,
                  uint8_t* out) const;
 
+    // Seal two disjoint inputs as one record, with a contiguous output and tag.
+    bool seal_pair_to(uint64_t counter, const uint8_t* prefix, size_t prefix_len,
+                      const uint8_t* payload, size_t payload_len, uint8_t* out) const;
+
     bool seal_nonce_to(const uint8_t* nonce, size_t nonce_len, const uint8_t* plaintext,
                        size_t length, uint8_t* out) const;
     bool open_nonce_to(const uint8_t* nonce, size_t nonce_len, const uint8_t* ciphertext,
