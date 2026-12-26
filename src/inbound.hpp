@@ -1,7 +1,7 @@
 #pragma once
 
-/// Shadowsocks 2022 (SIP022 AEAD-2022) inbound node (TCP & UDP, IPv4 & IPv6,
-/// single-user & multi-user EIH) and landing client dialer.
+/// Shadowsocks (SIP022 AEAD-2022 & Classic SIP004 AEAD) inbound node
+/// (TCP & UDP, IPv4 & IPv6, single-user & multi-user EIH) and landing client dialer.
 
 #include "kerlico/core/domain.hpp"
 #include "kerlico/core/listener.hpp"
@@ -24,6 +24,10 @@
 #include <vector>
 
 namespace kerlico {
+
+namespace ss_detail {
+class SsRelayReactor;
+}
 
 struct Ss2022Account {
     std::string email;
@@ -53,17 +57,23 @@ public:
     // Set before listening to inject listener and worker start failures.
     void set_thread_start_hook_for_test(void (*hook)()) { before_thread_start_ = hook; }
 
+    void untrack_fd(int fd);
+
 private:
     struct AccountSnapshot;
     struct UdpState;
+    struct HandshakeWorkerPool;
 
     void rebuild_snapshot_locked();
+    std::shared_ptr<const AccountSnapshot> load_snapshot();
     void serve();
     void handle_connection(int fd);
     void serve_udp();
     void handle_udp_packet(const uint8_t* data, size_t length, const sockaddr_storage& from,
-                           uint32_t from_len, std::vector<uint8_t>& scratch);
-    void untrack_fd(int fd);
+                           uint32_t from_len, uint8_t* scratch, size_t scratch_cap,
+                           const AccountSnapshot& snap,
+                           std::chrono::steady_clock::time_point batch_tp, int64_t batch_steady_sec,
+                           uint64_t batch_wall_sec, std::array<uint32_t, 256>& peer_user_hints);
     template <typename Fn>
     bool start_worker(int fd, Fn&& task);
 
@@ -78,6 +88,7 @@ private:
     std::map<std::vector<uint8_t>, std::string> accounts_;  // user key -> email
     std::map<std::array<uint8_t, 16>, std::pair<std::vector<uint8_t>, std::string>> by_hash_;
     std::shared_ptr<const AccountSnapshot> account_snapshot_;
+    std::atomic<uint64_t> snapshot_epoch_{1};
 
     // Independent TCP and UDP replay filters so high-rate UDP traffic cannot
     // evict TCP salts. Classic SS TCP uses a capacity-driven Ping-Pong Bloom
@@ -98,6 +109,8 @@ private:
 
     std::shared_ptr<UdpState> udp_state_;
     std::thread udp_thread_;
+    std::shared_ptr<ss_detail::SsRelayReactor> reactor_;
+    std::unique_ptr<HandshakeWorkerPool> worker_pool_;
 
     std::mutex conn_mutex_;
     std::condition_variable conn_cv_;

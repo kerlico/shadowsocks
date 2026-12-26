@@ -1,6 +1,7 @@
 #pragma once
 
-/// Shadowsocks 2022 (SIP022 AEAD-2022 edition) crypto and wire-format primitives.
+/// Shadowsocks 2022 (SIP022 AEAD-2022 edition) and Classic AEAD (SIP004)
+/// crypto and wire-format primitives.
 ///
 /// Wire format follows the official implementation (shadowsocks-rust,
 /// crates/shadowsocks-crypto v2 + relay/{tcprelay,udprelay}/aead_2022.rs):
@@ -9,6 +10,9 @@
 ///     - 2022-blake3-aes-128-gcm       (16-byte key, 16-byte salt, EIH capable)
 ///     - 2022-blake3-aes-256-gcm       (32-byte key, 32-byte salt, EIH capable)
 ///     - 2022-blake3-chacha20-poly1305 (32-byte key, 32-byte salt, XChaCha20 on UDP)
+///     - aes-128-gcm                   (16-byte key, 16-byte salt, Classic SIP004)
+///     - aes-256-gcm                   (32-byte key, 32-byte salt, Classic SIP004)
+///     - chacha20-ietf-poly1305        (32-byte key, 32-byte salt, Classic SIP004)
 ///
 ///   TCP stream:
 ///     Request:  salt | EIH? | AEAD(0, type=0 | timestamp(8 BE) | length(2 BE))
@@ -24,6 +28,7 @@
 ///   Address types: 0x01 IPv4, 0x03 domain, 0x04 IPv6 (SOCKS5_ADDR_TYPE_*).
 ///   Timestamp window: 30 seconds either way (SERVER_STREAM_TIMESTAMP_MAX_DIFF).
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -31,8 +36,8 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -62,6 +67,15 @@ struct Method {
 
     bool is_classic() const noexcept { return edition == Edition::ClassicAead; }
 };
+
+// Fills `out[0..len)` from a thread-private 16 KiB SIMD ChaCha20 CSPRNG pool
+// reseeded every 256 KiB from BoringSSL `RAND_bytes`.
+void fast_random_bytes(uint8_t* out, size_t len) noexcept;
+
+// Computes a single-block keyed BLAKE3 128-bit digest `(h0, h1)` over `(seed16, len, data)`
+// for compact 2-generation replay table indexing and fingerprinting.
+void hash_keyed_salt_128(const uint8_t seed[16], const uint8_t* data, size_t len,
+                         uint64_t& h0_out, uint64_t& h1_out) noexcept;
 
 // Parses official SIP022 AEAD-2022 ciphers and classic SIP004 AEAD ciphers
 // (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`); legacy stream ciphers are rejected.
@@ -109,6 +123,8 @@ size_t encode_socks_address_to(std::string_view host, uint16_t port, uint8_t* ou
 bool encode_socks_address(const std::string& host, uint16_t port, std::vector<uint8_t>& out);
 bool decode_socks_address(const uint8_t* data, size_t length, size_t& offset,
                           std::string& host, uint16_t& port);
+bool validate_socks_address_wire(const uint8_t* data, size_t length, size_t& addr_len_out,
+                                 uint16_t& port_out) noexcept;
 
 // The timestamp window the server and client accept (seconds either direction).
 constexpr uint64_t TIMESTAMP_MAX_DIFF = 30;
@@ -231,6 +247,19 @@ struct UdpClientPacketView {
     std::span<const uint8_t> payload;
 };
 
+// Zero-allocation client UDP view pointing directly at the wire `SOCKS5_ADDR`
+// and decrypted payload inside a caller-owned raw scratch slab.
+struct UdpRawClientPacketView {
+    uint64_t client_session_id{};
+    uint64_t packet_id{};
+    uint64_t timestamp{};
+    const uint8_t* socks_addr{nullptr};
+    size_t socks_addr_len{0};
+    uint16_t port{0};
+    const uint8_t* payload{nullptr};
+    size_t payload_len{0};
+};
+
 struct UdpServerPacket {
     uint64_t server_session_id{};
     uint64_t packet_id{};
@@ -322,11 +351,64 @@ std::optional<UdpServerPacketView> open_udp_server_packet_view(
     const Method& method, const std::vector<uint8_t>& user_key, const XChaChaCipher* xchacha,
     const uint8_t* data, size_t length, std::vector<uint8_t>& scratch);
 
+// Zero-allocation raw-slab server UDP codecs (no `std::string`, no `std::vector::resize`
+// zero-fill, no `std::function` heap wrapper, and in-place downlink sealing around a
+// pre-encoded `SOCKS5_ADDR` header).
+std::optional<UdpRawClientPacketView> open_udp_client_packet_direct_raw(
+    const Method& method, const uint8_t* key, size_t key_len, const XChaChaCipher* xchacha,
+    const uint8_t* data, size_t length, uint8_t* __restrict scratch, size_t scratch_cap) noexcept;
+
+using EihLookupFn = const std::vector<uint8_t>* (*)(void* ctx,
+                                                    const std::array<uint8_t, 16>& hash) noexcept;
+
+std::optional<std::pair<std::array<uint8_t, 16>, UdpRawClientPacketView>>
+open_udp_client_packet_eih_raw(const Method& method, const uint8_t* server_key,
+                               size_t server_key_len, EihLookupFn lookup_fn, void* lookup_ctx,
+                               const uint8_t* data, size_t length, uint8_t* __restrict scratch,
+                               size_t scratch_cap) noexcept;
+
+std::optional<UdpRawClientPacketView> open_classic_udp_packet_raw(
+    const Method& method, const uint8_t* key, size_t key_len, const uint8_t* data, size_t length,
+    uint8_t* __restrict scratch, size_t scratch_cap) noexcept;
+
+// Exact byte offset at which a non-empty UDP reply payload begins in the wire frame
+// (`choose_padding_len(payload_len) == 0` whenever `payload_len > 0`), allowing the
+// downlink reactor to `::recv` straight into its final wire position.
+inline size_t udp_server_payload_offset(const Method& method, size_t socks_addr_len) noexcept {
+    if (method.is_classic()) {
+        return method.salt_size + socks_addr_len;
+    }
+    if (method.kind == CipherKind::ChaCha20Poly1305) {
+        return 24 + 8 + 8 + 1 + 8 + 8 + 2 + socks_addr_len;
+    }
+    return 16 + 1 + 8 + 8 + 2 + socks_addr_len;
+}
+
+// Seals a server UDP reply in place inside `slab` (capacity >= 65536).
+// When `payload_in_place` is true and `payload_len > 0`, `payload` must already reside at
+// `slab + udp_server_payload_offset(method, socks_addr_len)`. Returns total wire length, or 0.
+size_t seal_udp_server_packet_inplace(const Method& method, const uint8_t* user_key,
+                                      size_t user_key_len, const XChaChaCipher* xchacha,
+                                      uint64_t server_session_id, uint64_t packet_id,
+                                      uint64_t timestamp, uint64_t client_session_id,
+                                      const uint8_t* socks_addr, size_t socks_addr_len,
+                                      const uint8_t* payload, size_t payload_len,
+                                      bool payload_in_place, uint8_t* slab,
+                                      size_t slab_cap) noexcept;
+
+size_t seal_classic_udp_packet_inplace(const Method& method, const uint8_t* key, size_t key_len,
+                                       const uint8_t* socks_addr, size_t socks_addr_len,
+                                       const uint8_t* payload, size_t payload_len,
+                                       bool payload_in_place, uint8_t* slab,
+                                       size_t slab_cap) noexcept;
+
 // ------------------------ Replay Protection Primitives ----------------------
 
-// 2-generation sliding time-window salt filter: retains salts for at least one
-// full rotation window (>= 60s) and never mass-wipes recently seen salts.
-// Stores salts inline (<= 64 bytes) so tree nodes perform zero inner heap allocations.
+// 2-generation sliding time-window salt filter backed by a SwissTable-style flat
+// open-addressing hash table (`1 B` hash tag + `8 B` keyed BLAKE3 fingerprint = `9 B/slot`,
+// `2.25 MiB` total at full `2 x 65,536` saturation, `< 6e-17` false-positive rate).
+// Performs zero per-packet heap allocations, reuses table slabs across rotations,
+// and releases memory back to 0 B when idle for two rotation intervals.
 class SaltReplayFilter {
 public:
     explicit SaltReplayFilter(
@@ -334,16 +416,18 @@ public:
         std::chrono::seconds rotate_interval = std::chrono::seconds(60))
         : max_per_gen_(max_per_gen > 0 ? max_per_gen : 1),
           rotate_interval_(rotate_interval),
-          last_rotate_(std::chrono::steady_clock::now()) {}
+          last_rotate_(std::chrono::steady_clock::now()) {
+        fast_random_bytes(seed_.data(), seed_.size());
+    }
 
     void prune_idle(
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
         if (now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_ * 2) {
-            curr_.clear();
-            prev_.clear();
+            curr_.reset();
+            prev_.reset();
             last_rotate_ = now;
         } else if (now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_) {
-            prev_ = std::move(curr_);
+            std::swap(prev_, curr_);
             curr_.clear();
             last_rotate_ = now;
         }
@@ -359,18 +443,20 @@ public:
             last_rotate_ = now;
         } else if ((now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_) ||
                    curr_.size() >= max_per_gen_) {
-            prev_ = std::move(curr_);
+            std::swap(prev_, curr_);
             curr_.clear();
             last_rotate_ = now;
         }
-        SaltKey key;
-        key.len = static_cast<uint8_t>(len);
-        std::memcpy(key.bytes.data(), data, len);
-        if (curr_.find(key) != curr_.end() || prev_.find(key) != prev_.end()) {
+
+        uint64_t h0 = 0;
+        uint64_t fp = 0;
+        hash_keyed_salt_128(seed_.data(), data, len, h0, fp);
+        const uint8_t htag = FlatSaltTable::tag_of(h0);
+
+        if (prev_.contains(h0, htag, fp)) {
             return false;
         }
-        curr_.insert(key);
-        return true;
+        return curr_.insert_unique(h0, htag, fp, max_per_gen_);
     }
 
     bool check_and_insert(
@@ -382,21 +468,170 @@ public:
 private:
     static constexpr size_t kMaxInlineSalt = 64;
 
-    struct SaltKey {
-        std::array<uint8_t, kMaxInlineSalt> bytes{};
-        uint8_t len{0};
+    class FlatSaltTable {
+    public:
+        FlatSaltTable() noexcept = default;
+        ~FlatSaltTable() noexcept { reset(); }
 
-        bool operator<(const SaltKey& o) const noexcept {
-            if (len != o.len) return len < o.len;
-            return std::memcmp(bytes.data(), o.bytes.data(), len) < 0;
+        FlatSaltTable(const FlatSaltTable&) = delete;
+        FlatSaltTable& operator=(const FlatSaltTable&) = delete;
+
+        FlatSaltTable(FlatSaltTable&& o) noexcept
+            : tags_(o.tags_), fps_(o.fps_), idxs_(o.idxs_), cap_(o.cap_), size_(o.size_) {
+            o.tags_ = nullptr;
+            o.fps_ = nullptr;
+            o.idxs_ = nullptr;
+            o.cap_ = 0;
+            o.size_ = 0;
         }
+
+        FlatSaltTable& operator=(FlatSaltTable&& o) noexcept {
+            if (this != &o) {
+                reset();
+                tags_ = o.tags_;
+                fps_ = o.fps_;
+                idxs_ = o.idxs_;
+                cap_ = o.cap_;
+                size_ = o.size_;
+                o.tags_ = nullptr;
+                o.fps_ = nullptr;
+                o.idxs_ = nullptr;
+                o.cap_ = 0;
+                o.size_ = 0;
+            }
+            return *this;
+        }
+
+        size_t size() const noexcept { return size_; }
+
+        static uint8_t tag_of(uint64_t h0) noexcept {
+            return static_cast<uint8_t>((h0 >> 57) | 0x80u);
+        }
+
+        bool contains(uint64_t h0, uint8_t htag, uint64_t fp) const noexcept {
+            if (size_ == 0) return false;
+            const size_t mask = cap_ - 1;
+            size_t idx = static_cast<size_t>(h0) & mask;
+            for (;;) {
+                const uint8_t t = tags_[idx];
+                if (t == 0) return false;
+                if (t == htag && fps_[idx] == fp) return true;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        bool insert_unique(uint64_t h0, uint8_t htag, uint64_t fp, size_t max_per_gen) {
+            const size_t full_cap = next_pow2(std::max<size_t>(8, max_per_gen * 2));
+            if (cap_ == 0) {
+                // Two-tier sizing: small connections/tests allocate <= 2048 slots (~26 KiB);
+                // high-rate UDP jumps directly to `full_cap` in one step without multi-MB
+                // intermediate allocator fragmentation.
+                rehash(std::min<size_t>(2048, full_cap), full_cap);
+            } else if ((size_ + 1) * 10 > cap_ * 7) {
+                rehash(std::max(cap_ * 2, full_cap), full_cap);
+            }
+            const size_t mask = cap_ - 1;
+            size_t idx = static_cast<size_t>(h0) & mask;
+            for (;;) {
+                const uint8_t t = tags_[idx];
+                if (t == 0) {
+                    tags_[idx] = htag;
+                    fps_[idx] = fp;
+                    if (idxs_ != nullptr) idxs_[idx] = static_cast<uint32_t>(h0);
+                    ++size_;
+                    return true;
+                }
+                if (t == htag && fps_[idx] == fp) {
+                    return false;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        void clear() noexcept {
+            if (tags_ != nullptr && size_ > 0) {
+                std::memset(tags_, 0, cap_);
+            }
+            size_ = 0;
+        }
+
+        void reset() noexcept {
+            if (tags_ != nullptr) {
+                ::operator delete[](tags_, std::align_val_t{64});
+                tags_ = nullptr;
+            }
+            if (fps_ != nullptr) {
+                ::operator delete[](fps_, std::align_val_t{64});
+                fps_ = nullptr;
+            }
+            if (idxs_ != nullptr) {
+                ::operator delete[](idxs_, std::align_val_t{64});
+                idxs_ = nullptr;
+            }
+            cap_ = 0;
+            size_ = 0;
+        }
+
+    private:
+        static size_t next_pow2(size_t n) noexcept {
+            size_t p = 8;
+            while (p < n) p <<= 1;
+            return p;
+        }
+
+        void rehash(size_t new_cap, size_t full_cap) {
+            auto* new_tags = static_cast<uint8_t*>(
+                ::operator new[](new_cap, std::align_val_t{64}));
+            std::memset(new_tags, 0, new_cap);
+            uint64_t* new_fps = nullptr;
+            uint32_t* new_idxs = nullptr;
+            try {
+                new_fps = static_cast<uint64_t*>(
+                    ::operator new[](new_cap * sizeof(uint64_t), std::align_val_t{64}));
+                // Only the small tier (< full_cap) needs to retain raw 32-bit bucket indices
+                // for its single upgrade to `full_cap`, saving 1 MiB at `full_cap`!
+                if (new_cap < full_cap) {
+                    new_idxs = static_cast<uint32_t*>(
+                        ::operator new[](new_cap * sizeof(uint32_t), std::align_val_t{64}));
+                }
+            } catch (...) {
+                ::operator delete[](new_tags, std::align_val_t{64});
+                if (new_fps != nullptr) ::operator delete[](new_fps, std::align_val_t{64});
+                throw;
+            }
+
+            const size_t mask = new_cap - 1;
+            for (size_t i = 0; i < cap_; ++i) {
+                const uint8_t t = tags_[i];
+                if (t == 0) continue;
+                const uint32_t h_low = (idxs_ != nullptr) ? idxs_[i] : static_cast<uint32_t>(fps_[i]);
+                size_t idx = static_cast<size_t>(h_low) & mask;
+                while (new_tags[idx] != 0) idx = (idx + 1) & mask;
+                new_tags[idx] = t;
+                new_fps[idx] = fps_[i];
+                if (new_idxs != nullptr) new_idxs[idx] = h_low;
+            }
+
+            reset();
+            tags_ = new_tags;
+            fps_ = new_fps;
+            idxs_ = new_idxs;
+            cap_ = new_cap;
+        }
+
+        uint8_t* tags_{nullptr};
+        uint64_t* fps_{nullptr};
+        uint32_t* idxs_{nullptr};
+        size_t cap_{0};
+        size_t size_{0};
     };
 
     size_t max_per_gen_;
     std::chrono::seconds rotate_interval_;
     std::chrono::steady_clock::time_point last_rotate_;
-    std::set<SaltKey> curr_;
-    std::set<SaltKey> prev_;
+    std::array<uint8_t, 16> seed_{};
+    FlatSaltTable curr_;
+    FlatSaltTable prev_;
 };
 
 // 2-generation Ping-Pong Bloom filter for Classic Shadowsocks AEAD TCP salts.
