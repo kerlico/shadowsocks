@@ -14,15 +14,14 @@
 | `ss2022` (SIP022) | `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` |
 | `ss` / `shadowsocks` (classic AEAD, SIP004) | `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305` |
 
-Both over TCP and UDP. Multi-user EIH (`iPSK:uPSK` keys plus a `serverKey`) is supported on `ss2022` nodes.
-A node configured as `ss2022` rejects classic methods at startup.
+Both method groups run over TCP and UDP. Multi-user Extensible Identity Headers (`iPSK:uPSK` keys plus a `serverKey`) are supported on `ss2022` nodes. A node configured as `ss2022` rejects classic methods at startup.
 
 **Supported landing**: the same method families via `make_ss2022_landing`.
-**Not supported**: stream ciphers (RC4-MD5, `aes-256-cfb`, …), `ssr`, and the legacy `table` mode.
+**Not supported**: stream ciphers (`rc4-md5`, `aes-256-cfb`, …), `ssr`, and the legacy `table` mode.
 
 ## 2. Interoperability
 
-The reference is shadowsocks-rust (SIP022 / SIP004). `tests/ss2022.cpp` checks the crypto against the official formulas: key decoding (hex, base64, `iPSK:uPSK`), subkey derivation, the official 12-byte little-endian counter nonce, and the TCP/UDP packet codecs. `tests/inbound.cpp` and `tests/landing.cpp` run hand-rolled official wire-format clients against the inbound and the landing.
+The wire reference is `shadowsocks-rust` (SIP022 / SIP004). `tests/ss2022.cpp` verifies key decoding (`hex`, `base64`, `iPSK:uPSK`), BLAKE3 and inline `HKDF-SHA1` subkey derivation against BoringSSL `HKDF(..., EVP_sha1(), ...)`, the 12-byte little-endian counter nonce, and the TCP/UDP packet codecs. `tests/inbound.cpp` and `tests/landing.cpp` run wire-format clients against the inbound and landing implementations across single-hop, two-hop, sniffed, and backpressured transfers.
 
 ## 3. Architecture
 
@@ -30,41 +29,45 @@ The reference is shadowsocks-rust (SIP022 / SIP004). `tests/ss2022.cpp` checks t
 flowchart TB
     CLI["external shadowsocks client"]
     subgraph IN["src/inbound.cpp · Ss2022Inbound"]
-        TCP["TCP listener: salt + length-prefixed<br/>AEAD chunks, timestamp window"]
-        UDP["UDP listener: per-session state,<br/>EIH header, nonce window"]
-        KEYS["per-user key table<br/>(blake3 + iPSK server key)"]
+        TCP["TCP listener + HandshakeWorkerPool"]
+        UDP["UDP listener: batched drain + MRU session/target tables"]
+        KEYS["immutable AccountSnapshot (epoch-cached)"]
     end
-    CRYPT["src/ss2022.cpp · crypto + codec"]
+    REAC["src/ss_io.hpp · 4-shard SsRelayReactor<br/>(kqueue / epoll native TCP + UDP adoption)"]
+    CRYPT["src/ss2022.cpp · AEAD, inline HKDF-SHA1,<br/>ChaCha20 CSPRNG pool, flat replay filter"]
     B3["third_party/blake3<br/>(Apache-2.0)"]
     OUT["kerlico-outbound (SDK)"]
     LAND["make_ss2022_landing"]
-    RMT["remote shadowsocks server"]
+    RMT["remote target or shadowsocks server"]
     CLI --> TCP & UDP
-    TCP & UDP --> KEYS --> CRYPT
-    CRYPT --> B3
-    TCP -- "Handoff" --> OUT
-    UDP -- "Handoff per session" --> OUT
+    TCP & UDP --> KEYS --> CRYPT --> B3
+    TCP & UDP -- "Handoff" --> OUT
+    OUT -- "try_adopt_native_{tcp,udp}_fd" --> REAC
+    REAC --> RMT
     OUT --> LAND --> RMT
 ```
 
+`Ss2022Inbound` authenticates incoming TCP streams and UDP datagrams against an epoch-versioned `AccountSnapshot` and hands validated flows to `Outbound::dispatch_node`. When `Outbound` selects a native socket exit, `SsRelayReactor` adopts the descriptors and relays traffic without per-connection or per-target threads; when `Outbound` selects a landing exit, the blocking stream implementation relays records with multi-chunk write coalescing.
+
 | File | Role |
 |---|---|
-| `src/ss2022.cpp/.hpp` | methods, key / subkey derivation (BLAKE3), AEAD frame codec, TCP request parsing, UDP packet codecs (`kerlico::ss2022`) |
-| `src/inbound.cpp/.hpp` | `Ss2022Inbound`: TCP + UDP listeners, salt/nonce handling, replay filters, user table, and `make_ss2022_landing` |
-| `src/module.cpp` | `kerlico::modules::shadowsocks()`: JSON → inbound / landing |
-| `third_party/blake3` | official BLAKE3 C reference (Apache-2.0), SIMD selected per architecture |
+| `src/ss2022.cpp/.hpp` | cipher definitions, BLAKE3 and inline `SHA1_Transform` `HKDF-SHA1` subkey derivation, `16 KiB` SIMD ChaCha20 CSPRNG pool, `AeadCipher` / `XChaChaCipher`, raw zero-allocation UDP codecs, and two-generation flat `SaltReplayFilter` (`kerlico::ss2022`) |
+| `src/ss_io.hpp` | `SsRelayPoller` (`kqueue` / `epoll`), four-shard `SsRelayReactor`, `FastTrafficCounters`, lock-free IPv4 `CompactPeerAddr`, and inline `UdpTargetWireKey` (`kerlico::ss_detail`) |
+| `src/inbound.cpp/.hpp` | `Ss2022Inbound`: TCP + UDP listeners, `HandshakeWorkerPool`, replay enforcement, user table, `Ss2022Stream`, `Ss2022UdpTargetStream`, and `make_ss2022_landing` |
+| `src/module.cpp` | `kerlico::modules::shadowsocks()`: JSON configuration parsing for inbounds and landings |
+| `third_party/blake3` | official BLAKE3 C implementation (Apache-2.0) with architecture SIMD dispatch |
 
 ## 4. Wire format
 
-Each TCP direction starts with a random salt. The classic first chunk contains the target address and optional payload. SIP022 uses an authenticated first header (type, timestamp, length, plus the request salt in the response) and an authenticated first body. A client body begins with the target, padding length and padding. Later records carry an authenticated big-endian length followed by an authenticated payload, with a 16-byte tag for each. The classic payload limit is 16,383 bytes and the SIP022 limit is 65,535 bytes.
+Each TCP direction begins with a random salt (`16` or `32` bytes). The classic first chunk encrypts the target `SOCKS5_ADDR` and optional initial payload. SIP022 encrypts a fixed-length header (`type`, 8-byte big-endian Unix timestamp, next-chunk length, plus the request salt in server responses) followed by a variable-length body (`SOCKS5_ADDR`, 2-byte big-endian padding length, zero padding, and initial payload on requests). Subsequent chunks carry an encrypted 2-byte big-endian length (+ `16 B` tag) followed by the encrypted payload (+ `16 B` tag). The maximum chunk payload is `16,383 B` (`0x3FFF`) for classic AEAD and `65,535 B` (`0xFFFF`) for SIP022.
 
 | UDP method | Datagram |
 |---|---|
-| Classic | Random salt, then the authenticated target address and payload |
-| SIP022 AES | Encrypted 16-byte session and packet IDs, optional client identity headers, then an authenticated body |
-| SIP022 ChaCha | 24-byte nonce, then authenticated session and packet IDs and body |
+| Classic | Random salt (`16` or `32 B`), then `AEAD(nonce=0, SOCKS5_ADDR \|\| payload)` |
+| SIP022 AES | AES-ECB encrypted 16-byte `(session_id, packet_id)` header, optional 16-byte EIH blocks, then `AEAD(nonce=header[4..16), body)` |
+| SIP022 ChaCha | 24-byte random nonce, then `XChaCha20-Poly1305(nonce, session_id \|\| packet_id \|\| body)` |
 
-The SIP022 body carries the direction, timestamp, client session ID in replies, padding length, padding, address and payload.
+The SIP022 UDP body carries the socket type (`0` client, `1` server), 8-byte timestamp, 8-byte `client_session_id` in server replies, 2-byte padding length, padding, `SOCKS5_ADDR`, and payload.
 
 ## 5. Handshake and session lifecycle
 
@@ -73,50 +76,79 @@ sequenceDiagram
     participant C as client
     participant I as Ss2022Inbound
     participant O as Outbound
+    participant R as SsRelayReactor
     participant T as target
     C->>I: salt + first chunk
-    I->>I: derive subkey (BLAKE3), check timestamp window
-    I->>I: authenticate user key (or EIH identity)
+    I->>I: derive subkey, check timestamp / replay
     alt valid
-        I->>O: Handoff(tag, user, target, stream)
-        O->>T: dial
-        loop chunks
-            C->>I: length + payload (AEAD)
-            I-->>C: relayed replies (server salt)
+        I->>O: dispatch_node(Handoff)
+        O->>T: dial native socket
+        O->>R: try_adopt_native_tcp_fd(client_fd, target_fd)
+        R->>T: flush initial plaintext
+        loop event-driven chunks
+            C->>R: AEAD(len) + AEAD(payload)
+            R->>T: writev(in-place plaintext slices)
+            T-->>R: readv / recv behind header gaps
+            R-->>C: in-place sealed chunks
         end
-    else stale timestamp or bad key
-        I-->>C: drop (no reply)
+    else classic auth failure
+        I->>I: silent drain until EOF or deadline
+    else SIP022 auth / timestamp / replay failure
+        I-->>C: SO_LINGER(0) RST close
     end
 ```
 
+Handshake workers run on a bounded `HandshakeWorkerPool` (24 warm `1 MiB`-stack `CompactThread` workers with overflow to detached `1 MiB` threads so slow drains never block new handshakes) and exit as soon as `SsRelayReactor` adopts the native socket pair.
+
 ```mermaid
 stateDiagram-v2
-    [*] → FirstChunk
-    FirstChunk → Authenticated : subkey ok, timestamp ok, key ok
-    FirstChunk → Dropped : any check fails
-    Authenticated → Relaying
-    Relaying → Relaying : session-id changes on salt change
-    Relaying → [*] : connection closes
+    [*] --> Handshake
+    Handshake --> AdoptedRelay : native exit adopted by SsRelayReactor
+    Handshake --> StreamRelay : landing exit (blocking stream)
+    Handshake --> SilentDrain : classic auth or replay failure
+    Handshake --> Aborted : SIP022 auth, timestamp, or replay failure
+    SilentDrain --> [*] : peer EOF or deadline
+    Aborted --> [*]
+    AdoptedRelay --> [*] : both directions EOF + rings drained, error, or 300s idle
+    StreamRelay --> [*] : connection closes
 ```
+
+Both TCP and UDP relays enforce a 300-second bidirectional idle timeout (`kRelayIdleTimeoutSec`) and preserve half-close (`SHUT_WR`) semantics until any pending outbound ring drains.
 
 ## 6. Data plane
 
 ```mermaid
 flowchart LR
-    RX["Wire slab"] --> AUTH["Open authenticated payload"]
-    AUTH -->|Fits| DEST["Caller buffer"]
-    AUTH -->|Short read| PIN["In-place plaintext and tag"]
-    PIN -->|Drain before refill| DEST
-    ADDR["Classic target address"] --> SEAL["BoringSSL sealv"]
-    DATA["First payload"] --> SEAL
-    SEAL --> TX["Contiguous wire slab"]
+    subgraph UP["Adopted TCP uplink"]
+        CRX["recv(client_fd) into wire_rx"] --> UOPEN["Open up to 32 frames<br/>in place (in == out)"]
+        UOPEN --> WV["Single writev(target_fd, iov)"]
+        WV -->|"EAGAIN tail"| URING["Lazy ContiguousByteRing<br/>(256 KiB / 64 KiB hysteresis)"]
+    end
+    subgraph DOWN["Adopted TCP downlink"]
+        TRV["SIP022: recv(65535) past gap<br/>Classic: 4-slot readv(16383) past 18B/16B gaps"] --> DSEAL["Seal headers + payloads<br/>in place (in == out)"]
+        DSEAL --> CSND["Single send(client_fd)"]
+    end
 ```
 
-Both TCP directions open whole records directly into the caller's buffer when it fits. A short read keeps the authenticated remainder in the receive slab. Reads and sniffing drain it before a refill can move the bytes. The classic landing seals its target address and first payload as one record without assembling a temporary plaintext. A dedicated mutex serializes the first record with the 50 ms address-only fallback. The reader can drain replies after that record even when a large write blocks. Failed classic handshakes drain until EOF or the handshake deadline.
+On adopted TCP connections, neither direction performs an intermediate user-space payload copy:
 
-UDP decoding returns a view into receiver scratch. The inbound checks authentication, timestamp and replay as applicable before handing the payload to a target. Under the target mutex, a waiting SDK reader receives one datagram directly. Further arrivals own their queued bytes before scratch is reused, with the existing limits of 256 packets and 256 KiB per target. The internal lookup key ends in a two-byte port. SIP022 AES header processing retains one BoringSSL key schedule per direction per thread and clears it on key change or thread exit. Classic packets still derive independent subkeys from fresh salts.
+- **Downlink**: SIP022 reads up to `65,535 B` directly behind the `18 B` length-header gap (or initial response header), seals in place, and issues one `::send`, avoiding `65,535 + 1 B` tail record splits. Classic AEAD issues a 4-slot `::readv` of `16,383 B` per slot (`65,532 B` max) directly behind the four `18 B` length-header and `16 B` payload-tag gaps, seals the filled slots in place as one contiguous wire slab, and issues one `::send`.
+- **Uplink**: receives up to `128 KiB` into `wire_rx`, opens up to 32 consecutive frames in place, coalesces adjacent slices into `struct iovec iov[32]`, and flushes via `::writev` before compacting any partial trailing frame. Non-adopted streams (`Ss2022Stream` and `Ss2022TcpLandingStream`) pack multiple sealed chunks into a `128 KiB` `AlignedRawBuf` before calling `write_all`.
 
-Both listeners poll the same SDK `StopPipe`. On teardown, signalling the pipe wakes both threads even if the platform cannot shut down a listening socket. The TCP listener is nonblocking and accepted streams use blocking I/O. The listener closes after the accept thread exits. UDP closes after the receiver and reply workers exit. Workers signal completion under the lifetime mutex. A failed listener launch releases its socket and preserves the other listener, if present. A failed worker launch drops only the accepted socket or newly registered UDP target.
+```mermaid
+flowchart LR
+    URX["UDP listener batch<br/>(Linux recvmmsg 64 / BSD recvfrom 64)"] --> UDEC["Raw scratch decrypt +<br/>wire SOCKS5_ADDR view"]
+    UDEC --> MRU["2-way MRU session +<br/>32B inline UdpTargetWireKey"]
+    MRU --> USND["Inline nonblocking send(target_fd)"]
+    DRX["Reactor recv(target_fd)<br/>at udp_server_payload_offset"] --> DENC["Pre-encoded SOCKS5_ADDR +<br/>in-place AEAD seal"]
+    DENC --> USENDTO["sendto(udp_fd) via atomic CompactPeerAddr"]
+```
+
+On UDP, `serve_udp` drains up to `4 x 64` datagrams per poll wakeup (`recvmmsg` on Linux, `recvfrom(..., MSG_DONTWAIT)` on macOS/BSD), hoists `steady_clock` and Unix timestamps per batch, and reads `AccountSnapshot` via an atomic epoch counter without locking `accounts_mutex_`. Validated packets look up sessions and targets through two-way MRU caches backed by `FlatHashMap`s keyed by the raw wire `SOCKS5_ADDR` (`UdpTargetWireKey`, inline up to `22 B`), avoiding per-packet string formatting. Once `Outbound::dial_native` hands `target_fd` to `Ss2022UdpTargetStream::try_adopt_native_udp_fd`, `serve_udp` writes uplink datagrams directly with nonblocking `::send(target_fd)` (ignoring `EMSGSIZE` without tearing down the association), and `SsRelayReactor` receives downlink replies directly at `udp_server_payload_offset`, prepends the cached `SOCKS5_ADDR`, seals in place, and sends to the roaming client endpoint stored in a lock-free IPv4 `CompactPeerAddr`. On `kqueue`, `EVFILT_READ`'s `ev.data` byte count suppresses trailing `EAGAIN` `recv` calls when a single datagram is queued.
+
+Crypto and replay primitives avoid per-packet syscalls and tree allocations: random salts, 24-byte `XChaCha20` nonces, and padding lengths draw from a thread-private `16 KiB` SIMD `CRYPTO_chacha_20` pool reseeded every `256 KiB` from `RAND_bytes`; classic `derive_classic_subkey` executes register-resident `HKDF-SHA1` directly over BoringSSL `SHA1_Transform` (reusing `PRK` `ipad`/`opad` midstates); and `SaltReplayFilter` uses a two-generation flat open-addressing table (`1 B` hash tag + `8 B` keyed single-block BLAKE3 fingerprint = `9 B/slot`, two-tier `2,048 -> 131,072` allocation, `2.25 MiB` total across both active generations at `2 x 65,536` capacity).
+
+On teardown, `~Ss2022Inbound()` signals `StopPipe`, joins the accept and UDP threads, drains handshake workers and `HandshakeWorkerPool`, barriers across all four `SsRelayReactor` shards via `close_owner_sync(this)` (releasing every adopted TCP and UDP descriptor before closing `udp_fd`), and drops its reference to `SsRelayReactor`.
 
 ## 7. Configuration
 
@@ -124,11 +156,11 @@ Inbound `settings` (`src/module.cpp`):
 
 | Key | Type | Default | Alias | Notes |
 |---|---|---|---|---|
-| `method` | string | required | — | one of the methods above |
+| `method` | string | required | — | one of the six methods in §1 |
 | `transport` | string | `"tcp"` | `network` | `tcp` or `udp` |
-| `serverKey` | string | — | `password` in single-user mode | base64 iPSK for EIH |
+| `serverKey` | string | — | `password` in single-user mode | base64 or hex iPSK for EIH |
 
-Per-user fields: `email`, `password` (alias `pass`, or `key`), base64 / hex raw key, or `iPSK:uPSK` for EIH users.
+Per-user fields: `email`, `password` (alias `pass`, or `key`), base64 / hex raw key (SIP022), `iPSK:uPSK` chain (SIP022 EIH), or UTF-8 password (classic AEAD).
 
 Landing `settings`:
 
@@ -139,26 +171,35 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Replay protection: timestamp window on the first chunk, a per-session packet window on SIP022 UDP, a separate salt filter on classic UDP, and a classic-salt bloom filter on TCP. Failures drop silently — no distinguishable error replies.
-- `ss2022` nodes refuse classic methods at startup rather than silently downgrading.
-- Keys and `serverKey` never appear in logs, the API or error messages.
+- Replay protection: `±30 s` timestamp window plus a two-generation sliding salt table on SIP022 TCP, a capacity-driven two-generation ping-pong Bloom filter (`131,072` salts/generation) on classic TCP, a per-session 64-packet sliding bitmap window on SIP022 UDP (`DualSessionReplay` on client landings), and an independent two-generation keyed flat salt table on classic UDP.
+- Anti-probing and reflection defense: classic TCP authentication or replay failures drain silently until peer EOF or deadline; SIP022 TCP failures close uniformly with `SO_LINGER(0)` RST; server and client streams reject `reply_salt == request_salt`.
+- `ss2022` nodes refuse classic methods at startup rather than downgrading.
+- Passwords, keys, and `serverKey` never appear in logs, the API, or error messages.
 
 ## 9. Testing
 
 | Test | Covers |
 |---|---|
-| `ss2022` | method parsing, subkey / identity-subkey derivation, AEAD roundtrip with the official nonce, key decoding (hex / base64 / `iPSK:uPSK`), TCP header parsing, UDP scratch views, key changes, tampering, EIH, XChaCha20, classic split-record equivalence |
-| `ss2022_inbound` | end-to-end with a hand-rolled SIP022 client: relay through an echo, stale timestamp and bad key rejected |
-| `ss2022_landing` | inbound ↔ landing over all six methods, TCP partial reads across half-close, domain ATYP preservation, burst UDP delivery, multi-user EIH, IPv6, multi-landing failover |
-| `ss2022_shutdown` | concurrent incomplete handshakes, TCP and UDP shutdown, listener and worker launch failures, descriptor recovery |
+| `ss2022` | method parsing, BLAKE3 and inline `HKDF-SHA1` cross-check against BoringSSL `HKDF`, AEAD little-endian counter nonce, key decoding (`hex` / `base64` / `iPSK:uPSK`), TCP header/request validation, flat `SaltReplayFilter` capacity/time rotation and idle release, `ClassicSaltBloomFilter`, `DualSessionReplay`, UDP codecs |
+| `ss2022_inbound` | end-to-end with a wire-format SIP022 client: echo relay, stale timestamp rejection, wrong key rejection |
+| `ss2022_landing` | inbound ↔ landing across all six methods, TCP partial reads across half-close, classic first-packet coalescing and server-first banner fallback, TCP/UDP replay isolation, reflection rejection, multi-user EIH, IPv6, multi-landing failover, reactor native adoption with HTTP `Host` sniffing and exact `Stats` accounting, `2 MiB` slow-peer backpressure, two-hop TCP/UDP chaining, `8 KiB` + oversize `EMSGSIZE` UDP survival, live `remove_user` |
+| `ss2022_shutdown` | concurrent incomplete handshakes, TCP and UDP shutdown, listener and worker launch failures, zero descriptor leaks |
 
 ## 10. Performance
 
-The table compares ordinary C++ `operator new` calls across the entire process against `33db23e` on macOS 26.5.1 arm64, Apple Clang 21, Release. A single AES-128-GCM landing sent 1,000 sequential 1,200-byte UDP requests through the matching inbound to an IPv4 loopback echo after 16 warmups. The driver checked each reply and slept 150 µs before the next request.
+Measured in an isolated forked server child process (`Ss2022Inbound` + `Outbound` + `Stats`, excluding client and origin driver threads) on macOS 26.5.1 arm64, AppleClang 21, `-O3`, 4 concurrent flows, `3.0 s` measurement window per run in `Base -> Cand -> Cand -> Base` (ABBA) order against `4a33878` (SDK `2630104`):
 
-| Method | Calls before / after | Requested bytes before / after |
-|---|---:|---:|
-| Classic | 4,002 / 2,000 | 1,412,096 / 192,000 |
-| SIP022 | 1,002 / 0 | 1,204,096 / 0 |
+| Scenario (4 flows, 3.0 s ABBA mean) | Baseline `4a33878` | Candidate | Delta |
+|---|---|---|---|
+| `2022-blake3-aes-128-gcm` TCP uplink (`1 Gbit/s`, `1 KiB` writes) | `40.51%` CPU (`3.24 ns/B`), `478,244` syscalls | `24.85%` CPU (`1.98 ns/B`), `303,150` syscalls | `-38.7%` CPU, `-36.6%` syscalls |
+| `2022-blake3-aes-128-gcm` TCP downlink (`1 Gbit/s`, `32 KiB`) | `18.23%` CPU (`1.46 ns/B`), `1,976 KiB` phys | `16.70%` CPU (`1.33 ns/B`), `1,696 KiB` phys | `-8.6%` CPU |
+| `aes-128-gcm` classic TCP downlink (`1 Gbit/s`, `32 KiB`) | `24.17%` CPU (`1.94 ns/B`), `45,981` syscalls | `20.65%` CPU (`1.66 ns/B`), `34,478` syscalls | `-14.5%` CPU, `-25.0%` syscalls |
+| `2022-blake3-aes-128-gcm` UDP uplink (`500 Mbit/s`, `1,000 B`) | `40.98%` CPU (`7.12%` U, `6.56 ns/B`), `137,195` csw | `23.52%` CPU (`3.42%` U, `3.76 ns/B`), `39,500` csw | `-42.7%` CPU, `3.47x` fewer csw |
+| `2022-blake3-chacha20-poly1305` UDP uplink (`500 Mbit/s`, `1,000 B`) | `54.48%` CPU (`13.00%` U, `8.71 ns/B`), `184,162` csw | `32.45%` CPU (`8.62%` U, `5.19 ns/B`), `60,385` csw | `-40.4%` CPU, `3.05x` fewer csw |
+| `2022-blake3-aes-128-gcm` EIH UDP uplink (`500 Mbit/s`, `1,000 B`) | `45.47%` CPU (`7.91%` U, `7.28 ns/B`), `151,860` csw | `30.59%` CPU (`4.17%` U, `4.90 ns/B`), `66,643` csw | `-32.6%` CPU, `2.28x` fewer csw |
+| `aes-128-gcm` classic UDP uplink (`500 Mbit/s`, `1,000 B`) | `69.84%` CPU (`20.69%` U, `11.18 ns/B`), `13,960 KiB` phys | `36.97%` CPU (`7.39%` U, `5.92 ns/B`), `3,808 KiB` phys | `-47.0%` CPU (`2.80x` lower User CPU), `3.67x` lower RAM |
+| `chacha20-ietf-poly1305` classic UDP uplink (`500 Mbit/s`, `1,000 B`) | `68.56%` CPU (`23.51%` U, `10.97 ns/B`), `13,896 KiB` phys | `35.29%` CPU (`11.54%` U, `5.64 ns/B`), `3,816 KiB` phys | `-48.5%` CPU (`2.04x` lower User CPU), `3.64x` lower RAM |
+| `aes-128-gcm` classic UDP downlink (`500 Mbit/s`, `1,000 B`) | `44.02%` CPU (`7.04 ns/B`), `563,323` syscalls | `41.87%` CPU (`6.70 ns/B`), `476,823` syscalls | `-4.9%` CPU, `-15.4%` syscalls, `0` per-target threads |
+| `2022-blake3-aes-128-gcm` UDP downlink (`500 Mbit/s`, `1,000 B`) | `38.56%` CPU (`6.17 ns/B`), `1,424 KiB` phys | `36.90%` CPU (`5.90 ns/B`), `1,272 KiB` phys | `-4.3%` CPU, `0` per-target threads |
 
-This workload usually finds a waiting reader. Bursts can still allocate queue storage. The two classic replay filters each allocate a salt entry for every round trip. A separate 4 KiB short-read test with increasing record sizes eliminated the transient plaintext allocations on both TCP peers. Paced CPU measurements varied with the scheduling interval, so these counts imply no general throughput gain. See [optimization.md §7.3](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md) for the shared verification procedure.
+On `2022-blake3-aes-128-gcm` TCP uplink with `32 KiB` writes (`1 Gbit/s`), baseline and candidate sit within `1.65 -> 1.73 ns/B` (`20.61% -> 21.63%` CPU) because large blocking reads already issue one syscall per chunk while the adopted reactor adds one `kevent` readiness check per chunk in exchange for `0` per-connection threads. See [optimization.md §7.6](https://github.com/kerlico/kerlico/blob/main/docs/optimization.md#76-local-protocol-measurements) for cross-protocol comparisons.

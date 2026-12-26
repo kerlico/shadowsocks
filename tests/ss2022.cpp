@@ -7,6 +7,8 @@
 #include "ss2022.hpp"
 
 #include <openssl/aead.h>
+#include <openssl/digest.h>
+#include <openssl/hkdf.h>
 
 #include <cassert>
 #include <cstdio>
@@ -271,6 +273,49 @@ int main() {
         // After +122s from last rotate, both generations are expired.
         auto t2 = t1 + std::chrono::seconds(122);
         assert(filter.check_and_insert(s4, t2));
+
+        // Stress flat open-addressing growth, length disambiguation ({1} vs {1, 0}),
+        // 48-byte long salts (> 32B BLAKE3 normalization), and idle memory release.
+        SaltReplayFilter bulk_filter(/*max_per_gen=*/2048, std::chrono::seconds(60));
+        assert(bulk_filter.check_and_insert(std::vector<uint8_t>{1}, t0));
+        assert(bulk_filter.check_and_insert(std::vector<uint8_t>{1, 0}, t0));
+        assert(!bulk_filter.check_and_insert(std::vector<uint8_t>{1}, t0));
+        assert(!bulk_filter.check_and_insert(std::vector<uint8_t>{1, 0}, t0));
+
+        std::vector<uint8_t> long_salt(48, 0xAB);
+        assert(bulk_filter.check_and_insert(long_salt, t0));
+        assert(!bulk_filter.check_and_insert(long_salt, t0));
+        for (uint32_t i = 0; i < 2045; ++i) {
+            uint8_t s16[16]{};
+            std::memcpy(s16, &i, sizeof(i));
+            s16[15] = 0xEE;
+            assert(bulk_filter.check_and_insert(s16, 16, t0));
+            assert(!bulk_filter.check_and_insert(s16, 16, t0));
+        }
+        // Still rejected after capacity rotation into `prev_`.
+        assert(!bulk_filter.check_and_insert(long_salt, t0));
+        bulk_filter.prune_idle(t0 + std::chrono::seconds(125));
+        assert(bulk_filter.check_and_insert(long_salt, t0 + std::chrono::seconds(125)));
+    }
+
+    // Cross-check register-resident inline HKDF-SHA1 (`derive_classic_subkey`) against
+    // BoringSSL's generic `HKDF(..., EVP_sha1(), ...)` across all key/salt sizes.
+    {
+        static constexpr uint8_t kInfo[] = "ss-subkey";
+        for (size_t ksz : {16u, 32u}) {
+            for (size_t ssz : {1u, 16u, 20u, 32u, 48u, 64u}) {
+                uint8_t ikm[32]{};
+                uint8_t salt[64]{};
+                fast_random_bytes(ikm, ksz);
+                fast_random_bytes(salt, ssz);
+                uint8_t fast_out[32]{};
+                uint8_t ref_out[32]{};
+                assert(derive_classic_subkey(ikm, ksz, salt, ssz, fast_out));
+                assert(HKDF(ref_out, ksz, EVP_sha1(), ikm, ksz, salt, ssz, kInfo,
+                            sizeof(kInfo) - 1) == 1);
+                assert(std::memcmp(fast_out, ref_out, ksz) == 0);
+            }
+        }
     }
 
     // ClassicSaltBloomFilter: capacity-driven 2-generation Ping-Pong Bloom filter

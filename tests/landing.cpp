@@ -889,6 +889,229 @@ int main() {
         }
     }
 
+    // 5. Reactor native adoption: HTTP Host sniffing (`PrebufferedStream` `initial_uplink`),
+    //    exact `Stats` byte accounting, 2 MiB slow-peer backpressure, 2-hop TCP/UDP chaining,
+    //    8 KiB + oversize UDP `EMSGSIZE` survival, and dynamic `remove_user`.
+    {
+        uint16_t large_udp_echo = 0;
+        {
+            int ufd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(ufd >= 0);
+            int buf_sz = 1024 * 1024;
+            (void)::setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+            (void)::setsockopt(ufd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            assert(::bind(ufd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+            socklen_t alen = sizeof(addr);
+            assert(::getsockname(ufd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+            large_udp_echo = ntohs(addr.sin_port);
+            std::thread([ufd]() {
+                std::vector<uint8_t> buf(65'535);
+                for (;;) {
+                    sockaddr_in from{};
+                    socklen_t flen = sizeof(from);
+                    ssize_t n = ::recvfrom(ufd, buf.data(), buf.size(), 0,
+                                           reinterpret_cast<sockaddr*>(&from), &flen);
+                    if (n <= 0) break;
+                    (void)::sendto(ufd, buf.data(), static_cast<size_t>(n), 0,
+                                   reinterpret_cast<sockaddr*>(&from), flen);
+                }
+                ::close(ufd);
+            }).detach();
+        }
+
+        for (const auto& [m_name, m_key] : std::vector<std::pair<std::string, std::string>>{
+                 {"2022-blake3-aes-128-gcm", kKey16A_B64},
+                 {"aes-256-gcm", "classic-reactor-pw"}}) {
+            Outbound out;
+            NodeRoute sniff_route;
+            sniff_route.sniff = true;
+            sniff_route.rules.push_back(
+                Rule{{"domain:blocked.reactor.invalid"}, OutboundChoice::Landing, "nonexistent"});
+            out.set_node_route("sniff-" + m_name, sniff_route);
+
+            Stats st;
+            Ss2022Inbound node("sniff-" + m_name, out, st, m_name);
+            assert(node.add_user({"sniff@ss", m_key}));
+            assert(node.listen("127.0.0.1", 0, Transport::Tcp));
+            assert(node.listen_udp("127.0.0.1", 0));
+
+            // 5a. Sniffed HTTP request + trailing payload over adopted TCP + exact byte stats.
+            auto dial_tcp =
+                make_ss2022_landing({"127.0.0.1", node.bound_port(), m_name, m_key, nullptr});
+            {
+                auto s = dial_tcp(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+                const std::string req =
+                    "GET / adopted HTTP/1.1\r\nHost: allowed.reactor.test\r\n\r\nBODY-1234567890";
+                assert(s->write(reinterpret_cast<const uint8_t*>(req.data()), req.size()) ==
+                       req.size());
+                s->close_write();
+                std::vector<uint8_t> echoed(req.size());
+                read_all_exact(*s, echoed.data(), echoed.size());
+                assert(std::string(echoed.begin(), echoed.end()) == req);
+            }
+            // Wait briefly for reactor shard downlink stats update before checking exact match.
+            for (int w = 0; w < 50; ++w) {
+                if (st.get("user>>>sniff@ss>>>traffic>>>downlink") == 69) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            assert(st.get("user>>>sniff@ss>>>traffic>>>uplink") == 69);
+            assert(st.get("user>>>sniff@ss>>>traffic>>>downlink") == 69);
+
+            // 5b. 2 MiB delayed-reader transfer exercising ContiguousByteRing high/low watermarks.
+            {
+                std::vector<uint8_t> bulk(2 * 1024 * 1024);
+                for (size_t i = 0; i < bulk.size(); ++i) {
+                    bulk[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFF);
+                }
+                auto s = dial_tcp(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+                std::thread writer([&]() {
+                    assert(s->write(bulk.data(), bulk.size()) == bulk.size());
+                    s->close_write();
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                std::vector<uint8_t> got(bulk.size());
+                size_t pos = 0;
+                while (pos < got.size()) {
+                    size_t n = s->read(got.data() + pos, std::min<size_t>(32768, got.size() - pos));
+                    assert(n > 0);
+                    pos += n;
+                }
+                writer.join();
+                assert(got == bulk);
+            }
+        }
+
+        // 5c. 2-hop chain (Entry Inbound -> Landing -> Exit Inbound -> Native TCP & UDP)
+        //     + 8192 B UDP datagram + 32000 B oversize EMSGSIZE survival + remove_user.
+        Outbound exit_out;
+        Stats exit_stats;
+        Ss2022Inbound exit_tcp("exit-tcp", exit_out, exit_stats, "2022-blake3-chacha20-poly1305");
+        assert(exit_tcp.add_user({"hop@exit", kKey32A_B64}));
+        assert(exit_tcp.listen("127.0.0.1", 0, Transport::Tcp));
+
+        Ss2022Inbound exit_udp("exit-udp", exit_out, exit_stats, "aes-128-gcm");
+        assert(exit_udp.add_user({"hop@exit", "exit-classic-udp"}));
+        assert(exit_udp.listen_udp("127.0.0.1", 0));
+
+        Outbound entry_out;
+        entry_out.add_landing_endpoint(
+            {"to-exit-tcp", make_ss2022_landing({"127.0.0.1", exit_tcp.bound_port(),
+                                                 "2022-blake3-chacha20-poly1305", kKey32A_B64,
+                                                 nullptr})});
+        entry_out.add_landing_endpoint(
+            {"to-exit-udp", make_ss2022_landing({"127.0.0.1", exit_udp.bound_port(), "aes-128-gcm",
+                                                 "exit-classic-udp", nullptr})});
+        NodeRoute rt_tcp;
+        rt_tcp.default_choice = OutboundChoice::Landing;
+        rt_tcp.landing_policy = "to-exit-tcp";
+        entry_out.set_node_route("entry-tcp", rt_tcp);
+
+        NodeRoute rt_udp;
+        rt_udp.default_choice = OutboundChoice::Landing;
+        rt_udp.landing_policy = "to-exit-udp";
+        entry_out.set_node_route("entry-udp", rt_udp);
+
+        Stats entry_stats;
+        Ss2022Inbound entry_tcp("entry-tcp", entry_out, entry_stats, "aes-128-gcm");
+        assert(entry_tcp.add_user({"hop@entry", "entry-classic-tcp"}));
+        assert(entry_tcp.listen("127.0.0.1", 0, Transport::Tcp));
+
+        Ss2022Inbound entry_udp("entry-udp", entry_out, entry_stats, "2022-blake3-aes-128-gcm");
+        assert(entry_udp.add_user({"hop@entry", kKey16A_B64}));
+        assert(entry_udp.listen_udp("127.0.0.1", 0));
+
+        {
+            auto dial = make_ss2022_landing(
+                {"127.0.0.1", entry_tcp.bound_port(), "aes-128-gcm", "entry-classic-tcp", nullptr});
+            auto s = dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            std::vector<uint8_t> payload(70'000, 0x5C);
+            assert(s->write(payload.data(), payload.size()) == payload.size());
+            s->close_write();
+            std::vector<uint8_t> rx(payload.size());
+            read_all_exact(*s, rx.data(), rx.size());
+            assert(rx == payload);
+        }
+        {
+            auto dial = make_ss2022_landing({"127.0.0.1", entry_udp.bound_port(),
+                                             "2022-blake3-aes-128-gcm", kKey16A_B64, nullptr});
+            auto s = dial(Destination{"127.0.0.1", large_udp_echo, Transport::Udp});
+            std::vector<uint8_t> d8k(8192);
+            for (size_t i = 0; i < d8k.size(); ++i) d8k[i] = static_cast<uint8_t>((i * 29) & 0xFF);
+            assert(s->write(d8k.data(), d8k.size()) == d8k.size());
+            std::vector<uint8_t> rx8k(8192);
+            assert(s->read(rx8k.data(), rx8k.size()) == d8k.size());
+            assert(rx8k == d8k);
+
+            // Direct adopted UDP oversize datagram (> macOS 9216B maxdgram -> EMSGSIZE) must
+            // not tear down the association for a subsequent normal datagram.
+            auto direct_dial = make_ss2022_landing({"127.0.0.1", exit_udp.bound_port(),
+                                                    "aes-128-gcm", "exit-classic-udp", nullptr});
+            auto ds = direct_dial(Destination{"127.0.0.1", large_udp_echo, Transport::Udp});
+            const char* ping1 = "before-oversize";
+            assert(ds->write(reinterpret_cast<const uint8_t*>(ping1), std::strlen(ping1)) ==
+                   std::strlen(ping1));
+            uint8_t pbuf[64]{};
+            assert(ds->read(pbuf, sizeof(pbuf)) == std::strlen(ping1));
+
+            // Inject an oversize encrypted packet straight to `exit_udp`'s listening port if OS
+            // permits local send, then verify `ds` still echoes normal datagrams cleanly.
+            auto cm = *ss2022::parse_method("aes-128-gcm");
+            std::vector<uint8_t> ekey;
+            std::vector<std::vector<uint8_t>> unused;
+            assert(ss2022::parse_password_keys(cm, "exit-classic-udp", ekey, unused));
+            std::vector<uint8_t> huge_plain(32'000, 0x33), huge_wire;
+            assert(ss2022::seal_classic_udp_packet(cm, ekey, "127.0.0.1", large_udp_echo,
+                                                   huge_plain.data(), huge_plain.size(),
+                                                   huge_wire));
+            int raw_ufd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(raw_ufd >= 0);
+            int big_snd = 65536;
+            (void)::setsockopt(raw_ufd, SOL_SOCKET, SO_SNDBUF, &big_snd, sizeof(big_snd));
+            sockaddr_in edst{};
+            edst.sin_family = AF_INET;
+            edst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            edst.sin_port = htons(exit_udp.bound_port());
+            (void)::sendto(raw_ufd, huge_wire.data(), huge_wire.size(), 0,
+                           reinterpret_cast<const sockaddr*>(&edst), sizeof(edst));
+            ::close(raw_ufd);
+
+            const char* ping2 = "after-oversize-ok";
+            assert(ds->write(reinterpret_cast<const uint8_t*>(ping2), std::strlen(ping2)) ==
+                   std::strlen(ping2));
+            std::vector<uint8_t> rx2(65'535);
+            size_t got2 = ds->read(rx2.data(), rx2.size());
+            if (got2 == huge_plain.size()) {
+                // On Linux where loopback allows 32 KB UDP datagrams, drain the huge echo too.
+                got2 = ds->read(rx2.data(), rx2.size());
+            }
+            assert(got2 == std::strlen(ping2));
+            assert(std::memcmp(rx2.data(), ping2, got2) == 0);
+        }
+
+        // Dynamic user removal revokes future handshakes immediately via atomic snapshot epoch.
+        assert(exit_tcp.remove_user("hop@exit"));
+        assert(!exit_tcp.remove_user("hop@exit"));
+        {
+            auto revoked = make_ss2022_landing({"127.0.0.1", exit_tcp.bound_port(),
+                                                "2022-blake3-chacha20-poly1305", kKey32A_B64,
+                                                nullptr});
+            auto s = revoked(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            const uint8_t b = 0x41;
+            (void)s->write(&b, 1);
+            bool failed = false;
+            try {
+                uint8_t out_b = 0;
+                if (s->read(&out_b, 1) == 0) failed = true;
+            } catch (const OpenError&) {
+                failed = true;
+            }
+            assert(failed);
+        }
+    }
+
     std::printf("ss2022 landing, eih, udp, and ipv6 end-to-end tests ok\n");
     return 0;
 }
