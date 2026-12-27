@@ -25,4 +25,4 @@ ctest --test-dir build --output-on-failure
 
 ## License
 
-[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). BLAKE3 in `third_party/blake3` is Apache-2.0.
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). BLAKE3 (`kerlico-blake3`, Apache-2.0) is provided by the Kerlico SDK.

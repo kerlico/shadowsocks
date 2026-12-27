@@ -7,9 +7,6 @@ if(PROJECT_IS_TOP_LEVEL)
 endif()
 option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 
-if(NOT TARGET kerlico-blake3)
-  add_subdirectory(third_party/blake3)
-endif()
 add_library(kerlico-shadowsocks STATIC
   src/ss2022.cpp
   src/inbound.cpp
