@@ -1,6 +1,6 @@
 # kerlico/shadowsocks
 
-Shadowsocks inbound (SIP022 2022-blake3 and classic AEAD, TCP + UDP) and landing dialer. Part of the Kerlico proxy server; see https://github.com/kerlico/kerlico. This repository owns exactly one protocol: everything under `src/` and `tests/` plus its private `third_party/`.
+Shadowsocks inbound (SIP022 2022-blake3 and classic AEAD, TCP + UDP) and landing dialer. Part of the Kerlico proxy server; see https://github.com/kerlico/kerlico. This repository owns exactly one protocol: everything under `src/` and `tests/` (BLAKE3 comes from the SDK's `kerlico-blake3`).
 
 ## Read first
 

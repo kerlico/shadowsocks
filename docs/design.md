@@ -35,7 +35,7 @@ flowchart TB
     end
     REAC["src/ss_io.hpp · 4-shard SsRelayReactor<br/>(kqueue / epoll native TCP + UDP adoption)"]
     CRYPT["src/ss2022.cpp · AEAD, inline HKDF-SHA1,<br/>ChaCha20 CSPRNG pool, flat replay filter"]
-    B3["third_party/blake3<br/>(Apache-2.0)"]
+    B3["kerlico-blake3 (SDK)<br/>(Apache-2.0)"]
     OUT["kerlico-outbound (SDK)"]
     LAND["make_ss2022_landing"]
     RMT["remote target or shadowsocks server"]
@@ -55,7 +55,6 @@ flowchart TB
 | `src/ss_io.hpp` | `SsRelayPoller` (`kqueue` / `epoll`), four-shard `SsRelayReactor`, `FastTrafficCounters`, lock-free IPv4 `CompactPeerAddr`, and inline `UdpTargetWireKey` (`kerlico::ss_detail`) |
 | `src/inbound.cpp/.hpp` | `Ss2022Inbound`: TCP + UDP listeners, `HandshakeWorkerPool`, replay enforcement, user table, `Ss2022Stream`, `Ss2022UdpTargetStream`, and `make_ss2022_landing` |
 | `src/module.cpp` | `kerlico::modules::shadowsocks()`: JSON configuration parsing for inbounds and landings |
-| `third_party/blake3` | official BLAKE3 C implementation (Apache-2.0) with architecture SIMD dispatch |
 
 ## 4. Wire format
 
