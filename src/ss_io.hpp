@@ -299,6 +299,7 @@ struct UdpAdoptedChannel {
     std::mutex fd_mu;
     int target_fd{-1};
     std::atomic<bool> active{true};
+    std::atomic<int> shard_idx{-1};
     std::atomic<int64_t> last_activity_sec{0};
     FastTrafficCounters counters;
 
@@ -546,7 +547,17 @@ public:
     bool adopt_udp(UdpAdoptSpec&& spec) {
         if (spec.target_fd < 0 || !spec.channel || spec.socks_addr_len == 0) return false;
         const size_t idx = next_shard_.fetch_add(1, std::memory_order_relaxed) & (kNumShards - 1);
+        spec.channel->shard_idx.store(static_cast<int>(idx), std::memory_order_release);
         return shards_[idx].enqueue_udp(std::move(spec));
+    }
+
+    void retire_udp_channel(const std::shared_ptr<UdpAdoptedChannel>& chan) noexcept {
+        if (!chan) return;
+        chan->active.store(false, std::memory_order_release);
+        const int idx = chan->shard_idx.load(std::memory_order_acquire);
+        if (idx >= 0 && static_cast<size_t>(idx) < kNumShards) {
+            shards_[static_cast<size_t>(idx)].retire_inactive_udp_async();
+        }
     }
 
     // Synchronously closes and removes all TCP and UDP descriptors belonging to `owner`
@@ -788,6 +799,14 @@ private:
             return true;
         }
 
+        void retire_inactive_udp_async() noexcept {
+            std::lock_guard<std::mutex> lock(queue_mu_);
+            if (stopping_ || pending_udp_sweep_) return;
+            const bool need_wake = all_queues_empty_locked();
+            pending_udp_sweep_ = true;
+            if (need_wake) notify_wake_locked();
+        }
+
         void close_owner_sync(const void* owner) {
             if (thread_.is_current_thread()) {
                 close_owner_on_shard(owner);
@@ -814,7 +833,8 @@ private:
 
     private:
         bool all_queues_empty_locked() const noexcept {
-            return pending_tcp_.empty() && pending_udp_.empty() && pending_tasks_.empty();
+            return pending_tcp_.empty() && pending_udp_.empty() && pending_tasks_.empty() &&
+                   !pending_udp_sweep_;
         }
 
         // Queue-transition notification rule (`docs/optimization.md` §4.8):
@@ -900,12 +920,15 @@ private:
             std::vector<TcpAdoptSpec> q_tcp;
             std::vector<UdpAdoptSpec> q_udp;
             std::vector<std::function<void()>> q_tasks;
+            bool sweep_udp = false;
             bool stopping_now = false;
             {
                 std::lock_guard<std::mutex> lock(queue_mu_);
                 q_tcp.swap(pending_tcp_);
                 q_udp.swap(pending_udp_);
                 q_tasks.swap(pending_tasks_);
+                sweep_udp = pending_udp_sweep_;
+                pending_udp_sweep_ = false;
                 stopping_now = stopping_;
             }
 
@@ -914,6 +937,16 @@ private:
             }
             for (auto& spec : q_udp) {
                 register_udp_flow(std::move(spec));
+            }
+            if (sweep_udp) {
+                for (size_t i = 0; i < udp_flows_.size();) {
+                    UdpFlow* u = udp_flows_[i];
+                    if (!u->channel || !u->channel->active.load(std::memory_order_acquire)) {
+                        retire_udp(u);
+                    } else {
+                        ++i;
+                    }
+                }
             }
             for (auto& task : q_tasks) {
                 if (task) task();
@@ -1003,6 +1036,16 @@ private:
         }
 
         void register_udp_flow(UdpAdoptSpec&& spec) {
+            if (!spec.channel || !spec.channel->active.load(std::memory_order_acquire)) {
+                if (spec.channel) {
+                    const int fd = spec.channel->detach_fd_for_close();
+                    if (fd >= 0) ::close(fd);
+                } else if (spec.target_fd >= 0) {
+                    ::close(spec.target_fd);
+                }
+                if (spec.on_retire) spec.on_retire();
+                return;
+            }
             auto* u = new UdpFlow(std::move(spec));
             u->list_idx = udp_flows_.size();
             udp_flows_.push_back(u);
@@ -1652,6 +1695,7 @@ private:
 
         std::mutex queue_mu_;
         bool stopping_{false};
+        bool pending_udp_sweep_{false};
         std::vector<TcpAdoptSpec> pending_tcp_;
         std::vector<UdpAdoptSpec> pending_udp_;
         std::vector<std::function<void()>> pending_tasks_;
@@ -1682,6 +1726,167 @@ private:
 
     std::atomic<size_t> next_shard_{0};
     std::array<Shard, kNumShards> shards_;
+};
+
+// Bounded LIFO reusable 1 MiB-stack handshake worker pool with automatic
+// overflow to `spawn_detached_worker` so slow anti-probing drains or blocking
+// Landing connections can never starve incoming handshakes.
+struct HandshakeWorkerPool {
+    static constexpr size_t kMaxWarmWorkers = 24;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stopping{false};
+    size_t idle_workers{0};
+    size_t live_workers{0};
+    size_t spawning_workers{0};
+    size_t detached_workers{0};
+    size_t joining_calls{0};
+    std::vector<std::function<void()>> queue;
+    std::vector<CompactThread> threads;
+    void (*before_spawn_for_test)(){nullptr};
+
+    HandshakeWorkerPool() { threads.reserve(kMaxWarmWorkers); }
+    ~HandshakeWorkerPool() { shutdown(); }
+
+    HandshakeWorkerPool(const HandshakeWorkerPool&) = delete;
+    HandshakeWorkerPool& operator=(const HandshakeWorkerPool&) = delete;
+
+    // Returns true iff `fn` was accepted and will be executed by a worker.
+    // Returns false (when stopping) or throws ONLY before `fn` is queued, leaving
+    // descriptor ownership strictly with the caller.
+    bool dispatch(std::function<void()> fn) {
+        bool spawn_warm = false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (stopping) return false;
+            if (idle_workers > queue.size()) {
+                queue.push_back(std::move(fn));
+                cv.notify_all();
+                return true;
+            }
+            if (live_workers < kMaxWarmWorkers) {
+                if (threads.size() + spawning_workers >= threads.capacity()) {
+                    threads.reserve(threads.size() + spawning_workers + 1);
+                }
+                ++live_workers;
+                ++spawning_workers;
+                spawn_warm = true;
+            } else {
+                ++detached_workers;
+            }
+        }
+
+        if (spawn_warm) {
+            CompactThread t;
+            try {
+                if (before_spawn_for_test) before_spawn_for_test();
+                t = CompactThread([this] { loop(); });
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mu);
+                --spawning_workers;
+                --live_workers;
+                if (!stopping && live_workers > 0) {
+                    queue.push_back(std::move(fn));
+                    cv.notify_all();
+                    return true;
+                }
+                cv.notify_all();
+                throw;
+            }
+
+            std::lock_guard<std::mutex> lock(mu);
+            --spawning_workers;
+            threads.push_back(std::move(t));
+            if (stopping) {
+                cv.notify_all();
+                return false;
+            }
+            queue.push_back(std::move(fn));
+            cv.notify_all();
+            return true;
+        }
+
+        try {
+            if (before_spawn_for_test) before_spawn_for_test();
+            auto detached_fn = [this, fn = std::move(fn)]() mutable {
+                struct DetachedGuard {
+                    HandshakeWorkerPool* pool;
+                    ~DetachedGuard() {
+                        std::lock_guard<std::mutex> lock(pool->mu);
+                        --pool->detached_workers;
+                        if (pool->stopping && pool->detached_workers == 0) {
+                            pool->cv.notify_all();
+                        }
+                    }
+                } guard{this};
+                try {
+                    if (fn) fn();
+                } catch (...) {
+                }
+            };
+            spawn_detached_worker(std::move(detached_fn));
+            return true;
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mu);
+            --detached_workers;
+            if (stopping && detached_workers == 0) cv.notify_all();
+            throw;
+        }
+    }
+
+    void shutdown() {
+        for (;;) {
+            std::vector<CompactThread> to_join;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                stopping = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return spawning_workers == 0; });
+                if (threads.empty()) {
+                    cv.wait(lock, [&] {
+                        return spawning_workers == 0 && joining_calls == 0 &&
+                               detached_workers == 0 && live_workers == 0 && threads.empty();
+                    });
+                    return;
+                }
+                to_join.swap(threads);
+                ++joining_calls;
+                cv.notify_all();
+            }
+            for (auto& t : to_join) {
+                if (t.joinable()) t.join();
+            }
+            std::lock_guard<std::mutex> lock(mu);
+            --joining_calls;
+            cv.notify_all();
+        }
+    }
+
+    void loop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                ++idle_workers;
+                cv.wait(lock, [&] { return stopping || !queue.empty(); });
+                --idle_workers;
+                if (queue.empty()) {
+                    --live_workers;
+                    cv.notify_all();
+                    return;
+                }
+                task = std::move(queue.back());
+                queue.pop_back();
+            }
+            if (task) {
+                try {
+                    task();
+                } catch (...) {
+                }
+            }
+        }
+    }
 };
 
 }  // namespace kerlico::ss_detail

@@ -170,7 +170,9 @@ Landing `settings`:
 
 ## 8. Security notes
 
-- Replay protection: `±30 s` timestamp window plus a two-generation sliding salt table on SIP022 TCP, a capacity-driven two-generation ping-pong Bloom filter (`131,072` salts/generation) on classic TCP, a per-session 64-packet sliding bitmap window on SIP022 UDP (`DualSessionReplay` on client landings), and an independent two-generation keyed flat salt table on classic UDP.
+- Replay protection: `±30 s` (`60 s`) timestamp window plus a two-generation sliding salt table (`65 s`/generation) on SIP022 TCP, a capacity-driven two-generation ping-pong Bloom filter (`131,072` salts/generation) on classic TCP, a per-session 64-packet sliding bitmap window on SIP022 UDP (`DualSessionReplay` on client landings) backed by a two-generation replay table (`65 s`/generation) independent of the `30 s` idle UDP session cleanup, and an independent two-generation keyed flat salt table (`65 s`/generation) on classic UDP.
+- UDP roaming and session eviction: client return addresses (`CompactPeerAddr`) update only after AEAD authentication and replay acceptance so replayed datagrams from spoofed source addresses cannot hijack active sessions; evicted or closed UDP sessions abort their target streams and retire adopted `UdpFlow` descriptors immediately.
+- Multi-user EIH enforcement: in SIP022 multi-user mode (`2022-blake3-aes-128-gcm` and `2022-blake3-aes-256-gcm` with `serverKey` or multiple `users`), EIH authenticated under `iPSK` is mandatory on both TCP and UDP without falling back to an `O(N)` non-EIH `uPSK` scan.
 - Anti-probing and reflection defense: classic TCP authentication or replay failures drain silently until peer EOF or deadline; SIP022 TCP failures close uniformly with `SO_LINGER(0)` RST; server and client streams reject `reply_salt == request_salt`.
 - `ss2022` nodes refuse classic methods at startup rather than downgrading.
 - Passwords, keys, and `serverKey` never appear in logs, the API, or error messages.
@@ -181,8 +183,8 @@ Landing `settings`:
 |---|---|
 | `ss2022` | method parsing, BLAKE3 and inline `HKDF-SHA1` cross-check against BoringSSL `HKDF`, AEAD little-endian counter nonce, key decoding (`hex` / `base64` / `iPSK:uPSK`), TCP header/request validation, flat `SaltReplayFilter` capacity/time rotation and idle release, `ClassicSaltBloomFilter`, `DualSessionReplay`, UDP codecs |
 | `ss2022_inbound` | end-to-end with a wire-format SIP022 client: echo relay, stale timestamp rejection, wrong key rejection |
-| `ss2022_landing` | inbound ↔ landing across all six methods, TCP partial reads across half-close, classic first-packet coalescing and server-first banner fallback, TCP/UDP replay isolation, reflection rejection, multi-user EIH, IPv6, multi-landing failover, reactor native adoption with HTTP `Host` sniffing and exact `Stats` accounting, `2 MiB` slow-peer backpressure, two-hop TCP/UDP chaining, `8 KiB` + oversize `EMSGSIZE` UDP survival, live `remove_user` |
-| `ss2022_shutdown` | concurrent incomplete handshakes, TCP and UDP shutdown, listener and worker launch failures, zero descriptor leaks |
+| `ss2022_landing` | inbound ↔ landing across all six methods, TCP partial reads across half-close, classic first-packet coalescing and server-first banner fallback, TCP/UDP replay isolation, reflection rejection, multi-user EIH (including forged/omitted EIH rejection), SIP022 UDP replay return-address hijack defense, UDP session eviction replay persistence and `UdpFlow` retirement, IPv6, multi-landing failover, reactor native adoption with HTTP `Host` sniffing and exact `Stats` accounting, `2 MiB` slow-peer backpressure, two-hop TCP/UDP chaining, `8 KiB` + oversize `EMSGSIZE` UDP survival, live `remove_user` |
+| `ss2022_shutdown` | `HandshakeWorkerPool` spawn-failure rollback/fallback and concurrent dispatch/shutdown, concurrent incomplete handshakes, TCP and UDP shutdown, listener and worker launch failures, zero descriptor leaks |
 
 ## 10. Performance
 

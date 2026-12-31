@@ -25,7 +25,7 @@ std::unique_ptr<InboundNode> make_inbound(const InboundSpec& spec, Outbound& out
     }
     auto inbound = std::make_unique<Ss2022Inbound>(spec.tag, outbound, stats, method);
     std::string server_key = str(spec.settings, "serverKey", "password");
-    if (!server_key.empty() && spec.accounts_external) {
+    if (!server_key.empty() && (spec.accounts_external || !spec.accounts.empty())) {
         inbound->set_server_key(server_key);
     } else if (!server_key.empty()) {
         inbound->add_user({spec.tag + "@" + spec.protocol, server_key});

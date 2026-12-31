@@ -14,9 +14,11 @@
 
 #include <arpa/inet.h>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -471,6 +473,143 @@ void test_eih_multiuser(const std::string& method, const std::string& server_b64
         const uint64_t colliding_sid = 0x1122334455667788ULL;
         send_and_recv(akey, colliding_sid, 1, "alice-isolated-udp");
         send_and_recv(bkey, colliding_sid, 1, "bob-isolated-udp");
+
+        // Multi-user EIH strict enforcement (TCP & UDP):
+        // 1) Non-EIH request with valid `alice_uPSK` alone (omitting `iPSK`) MUST be rejected
+        //    rather than falling back to an O(N) `uPSK` scan.
+        // 2) Forged `iPSK` (`bob_uPSK:alice_uPSK`) MUST be rejected.
+        // 3) Forged EIH block (bit-flipped EIH or EIH pointing to `bob` with `alice` body)
+        //    MUST be rejected in O(1).
+        for (const std::string& bad_pw :
+             {alice_b64, bob_b64 + std::string(":") + alice_b64, server_b64}) {
+            auto bad_dial =
+                make_ss2022_landing({"127.0.0.1", tcp_port, method, bad_pw, nullptr});
+            auto s = bad_dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
+            const uint8_t probe = 0x55;
+            (void)s->write(&probe, 1);
+            bool rejected = false;
+            try {
+                uint8_t out_b = 0;
+                if (s->read(&out_b, 1) == 0) rejected = true;
+            } catch (const OpenError&) {
+                rejected = true;
+            }
+            assert(rejected);
+        }
+
+        // Raw TCP forged EIH: valid `iPSK` encrypting `bob`'s identity hash while the
+        // header/body are sealed under `alice`'s `uPSK` (and bit-flipped EIH block).
+        for (int variant = 0; variant < 2; ++variant) {
+            std::vector<uint8_t> salt(parsed_m->salt_size, static_cast<uint8_t>(0x31 + variant));
+            uint8_t id_subkey[32];
+            ss2022::derive_identity_subkey(skey.data(), skey.size(), salt.data(), salt.size(),
+                                           id_subkey);
+            uint8_t bob_hash[16];
+            ss2022::identity_hash16(bkey.data(), bkey.size(), bob_hash);
+            uint8_t eih_blk[16];
+            assert(ss2022::aes_ecb_encrypt_block(id_subkey, parsed_m->key_size, bob_hash, eih_blk));
+            if (variant == 1) {
+                uint8_t alice_hash[16];
+                ss2022::identity_hash16(akey.data(), akey.size(), alice_hash);
+                assert(ss2022::aes_ecb_encrypt_block(id_subkey, parsed_m->key_size, alice_hash,
+                                                     eih_blk));
+                eih_blk[0] ^= 0x80;  // Corrupt EIH ciphertext block
+            }
+
+            uint8_t alice_sub[32];
+            ss2022::derive_subkey(akey.data(), akey.size(), salt.data(), salt.size(), alice_sub);
+            ss2022::AeadCipher aead(parsed_m->kind, alice_sub, akey.size());
+
+            uint64_t ts = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+            uint8_t addr_buf[ss2022::MAX_ENCODED_SOCKS_ADDR_LEN];
+            size_t alen = ss2022::encode_socks_address_to("127.0.0.1", tcp_echo, addr_buf);
+            std::vector<uint8_t> chunk(alen + 2 + 3);
+            std::memcpy(chunk.data(), addr_buf, alen);
+            chunk[alen] = 0;
+            chunk[alen + 1] = 0;
+            std::memcpy(chunk.data() + alen + 2, "bad", 3);
+
+            uint8_t hdr_plain[11]{};
+            hdr_plain[0] = 0;
+            for (int i = 0; i < 8; ++i) hdr_plain[1 + i] = static_cast<uint8_t>(ts >> (56 - i * 8));
+            hdr_plain[9] = static_cast<uint8_t>(chunk.size() >> 8);
+            hdr_plain[10] = static_cast<uint8_t>(chunk.size() & 0xFF);
+
+            std::vector<uint8_t> wire(salt.size() + 16 + (11 + 16) + (chunk.size() + 16));
+            std::memcpy(wire.data(), salt.data(), salt.size());
+            std::memcpy(wire.data() + salt.size(), eih_blk, 16);
+            assert(aead.seal_to(0, hdr_plain, 11, nullptr, 0, wire.data() + salt.size() + 16));
+            assert(aead.seal_to(1, chunk.data(), chunk.size(), nullptr, 0,
+                                wire.data() + salt.size() + 16 + 27));
+
+            int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+            assert(cfd >= 0);
+            struct timeval tv{1, 0};
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons(tcp_port);
+            assert(::connect(cfd, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0);
+            assert(::send(cfd, wire.data(), wire.size(), 0) ==
+                   static_cast<ssize_t>(wire.size()));
+            uint8_t rbyte = 0;
+            assert(::recv(cfd, &rbyte, 1, 0) <= 0);
+            ::close(cfd);
+        }
+
+        // UDP forged / omitted EIH packets MUST all be silently dropped.
+        {
+            int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            assert(fd >= 0);
+            struct timeval tv{0, 150000};
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            sockaddr_in dst{};
+            dst.sin_family = AF_INET;
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            dst.sin_port = htons(udp_port);
+            uint64_t ts = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+            const uint8_t msg[] = "forged-eih";
+
+            // (a) Omitted EIH (direct `alice_uPSK` packet without `iPSK`).
+            std::vector<uint8_t> non_eih_wire;
+            assert(ss2022::seal_udp_client_packet(*parsed_m, akey, {}, 0x7788ULL, 1, ts,
+                                                  "127.0.0.1", udp_echo, msg, sizeof(msg) - 1,
+                                                  non_eih_wire));
+            assert(::sendto(fd, non_eih_wire.data(), non_eih_wire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+                   static_cast<ssize_t>(non_eih_wire.size()));
+            uint8_t rbuf[256];
+            assert(::recv(fd, rbuf, sizeof(rbuf), 0) < 0);
+
+            // (b) Wrong `iPSK` (`bob_uPSK` used as `iPSK` with `alice_uPSK` payload).
+            std::vector<uint8_t> wrong_ipsk_wire;
+            assert(ss2022::seal_udp_client_packet(*parsed_m, akey, {bkey}, 0x7789ULL, 1, ts,
+                                                  "127.0.0.1", udp_echo, msg, sizeof(msg) - 1,
+                                                  wrong_ipsk_wire));
+            assert(::sendto(fd, wrong_ipsk_wire.data(), wrong_ipsk_wire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+                   static_cast<ssize_t>(wrong_ipsk_wire.size()));
+            assert(::recv(fd, rbuf, sizeof(rbuf), 0) < 0);
+
+            // (c) Bit-flipped EIH block on an otherwise valid `server_iPSK:alice_uPSK` packet.
+            std::vector<uint8_t> tampered_eih_wire;
+            assert(ss2022::seal_udp_client_packet(*parsed_m, akey, {skey}, 0x778AULL, 1, ts,
+                                                  "127.0.0.1", udp_echo, msg, sizeof(msg) - 1,
+                                                  tampered_eih_wire));
+            tampered_eih_wire[16] ^= 0xFF;
+            assert(::sendto(fd, tampered_eih_wire.data(), tampered_eih_wire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
+                   static_cast<ssize_t>(tampered_eih_wire.size()));
+            assert(::recv(fd, rbuf, sizeof(rbuf), 0) < 0);
+            ::close(fd);
+        }
     }
 }
 
@@ -1110,6 +1249,216 @@ int main() {
             }
             assert(failed);
         }
+    }
+
+    // 6. SIP022 UDP replay return-address hijack defense + UDP session eviction replay
+    //    persistence across the 60s SIP022 timestamp window & immediate `UdpFlow` retirement.
+    {
+        auto count_open_fds = []() {
+            int count = 0;
+            for (int fd = 0; fd < 1024; ++fd) {
+                if (::fcntl(fd, F_GETFD) != -1 || errno != EBADF) ++count;
+            }
+            return count;
+        };
+
+        // Controlled UDP origin socket so we can push asynchronous downlink packets
+        // AFTER a spoofed-source replay attempt without sending any new legitimate uplink.
+        int origin_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(origin_fd >= 0);
+        struct timeval origin_tv{0, 200000};
+        ::setsockopt(origin_fd, SOL_SOCKET, SO_RCVTIMEO, &origin_tv, sizeof(origin_tv));
+        sockaddr_in origin_addr{};
+        origin_addr.sin_family = AF_INET;
+        origin_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        origin_addr.sin_port = 0;
+        assert(::bind(origin_fd, reinterpret_cast<sockaddr*>(&origin_addr), sizeof(origin_addr)) ==
+               0);
+        socklen_t origin_len = sizeof(origin_addr);
+        assert(::getsockname(origin_fd, reinterpret_cast<sockaddr*>(&origin_addr), &origin_len) ==
+               0);
+        const uint16_t origin_port = ntohs(origin_addr.sin_port);
+
+        Outbound out;
+        Stats st;
+        Ss2022Inbound sip_udp("sip-hijack-udp", out, st, "2022-blake3-aes-128-gcm");
+        assert(sip_udp.set_server_key(kServerKey16_B64));
+        assert(sip_udp.add_user({"alice@udp", kKey16A_B64}));
+        assert(sip_udp.listen_udp("127.0.0.1", 0));
+
+        auto m128 = *ss2022::parse_method("2022-blake3-aes-128-gcm");
+        std::vector<uint8_t> skey, akey;
+        assert(ss2022::parse_key_material(kServerKey16_B64, 16, skey));
+        assert(ss2022::parse_key_material(kKey16A_B64, 16, akey));
+
+        int legit_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        int spoof_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        assert(legit_fd >= 0 && spoof_fd >= 0);
+        struct timeval legit_tv{1, 0};
+        struct timeval spoof_tv{0, 150000};
+        ::setsockopt(legit_fd, SOL_SOCKET, SO_RCVTIMEO, &legit_tv, sizeof(legit_tv));
+        ::setsockopt(spoof_fd, SOL_SOCKET, SO_RCVTIMEO, &spoof_tv, sizeof(spoof_tv));
+
+        sockaddr_in bind_loop{};
+        bind_loop.sin_family = AF_INET;
+        bind_loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(::bind(legit_fd, reinterpret_cast<sockaddr*>(&bind_loop), sizeof(bind_loop)) == 0);
+        assert(::bind(spoof_fd, reinterpret_cast<sockaddr*>(&bind_loop), sizeof(bind_loop)) == 0);
+
+        sockaddr_in ss_dst{};
+        ss_dst.sin_family = AF_INET;
+        ss_dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ss_dst.sin_port = htons(sip_udp.bound_port());
+
+        const int fds_baseline = count_open_fds();
+        const uint64_t sid = 0xCAFEBABE55667788ULL;
+        const uint64_t now_ts = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+
+        // Step 6a: Legitimate client sends packet_id=100 -> establishes session & adopted UdpFlow.
+        std::vector<uint8_t> pkt100;
+        const std::string msg100 = "legit-uplink-100";
+        assert(ss2022::seal_udp_client_packet(
+            m128, akey, {skey}, sid, 100, now_ts, "127.0.0.1", origin_port,
+            reinterpret_cast<const uint8_t*>(msg100.data()), msg100.size(), pkt100));
+        assert(::sendto(legit_fd, pkt100.data(), pkt100.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&ss_dst), sizeof(ss_dst)) ==
+               static_cast<ssize_t>(pkt100.size()));
+
+        uint8_t obuf[512];
+        sockaddr_in adopted_flow_addr{};
+        socklen_t adopted_flow_len = sizeof(adopted_flow_addr);
+        ssize_t on = ::recvfrom(origin_fd, obuf, sizeof(obuf), 0,
+                                reinterpret_cast<sockaddr*>(&adopted_flow_addr),
+                                &adopted_flow_len);
+        assert(on == static_cast<ssize_t>(msg100.size()));
+        assert(std::memcmp(obuf, msg100.data(), msg100.size()) == 0);
+
+        const std::string reply1 = "origin-reply-1";
+        assert(::sendto(origin_fd, reply1.data(), reply1.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&adopted_flow_addr),
+                        adopted_flow_len) == static_cast<ssize_t>(reply1.size()));
+        uint8_t cbuf[512];
+        ssize_t cn = ::recv(legit_fd, cbuf, sizeof(cbuf), 0);
+        assert(cn > 0);
+        auto dec1 = ss2022::open_udp_server_packet(m128, akey, cbuf, static_cast<size_t>(cn));
+        assert(dec1.has_value());
+        assert(std::string(dec1->payload.begin(), dec1->payload.end()) == reply1);
+        assert(count_open_fds() > fds_baseline);
+
+        // Step 6b: Spoofed UDP source replays the exact captured `pkt100` bytes!
+        // Must neither forward uplink to `origin_fd` NOR hijack `session->peer` away from `legit_fd`.
+        assert(::sendto(spoof_fd, pkt100.data(), pkt100.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&ss_dst), sizeof(ss_dst)) ==
+               static_cast<ssize_t>(pkt100.size()));
+        assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) < 0);
+
+        // Origin now pushes a second unsolicited reply without `legit_fd` sending anything else:
+        // `legit_fd` MUST still receive it, and `spoof_fd` MUST receive nothing!
+        const std::string reply2 = "push-after-spoof-replay";
+        assert(::sendto(origin_fd, reply2.data(), reply2.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&adopted_flow_addr),
+                        adopted_flow_len) == static_cast<ssize_t>(reply2.size()));
+        assert(::recv(spoof_fd, cbuf, sizeof(cbuf), 0) < 0);
+        cn = ::recv(legit_fd, cbuf, sizeof(cbuf), 0);
+        assert(cn > 0);
+        auto dec2 = ss2022::open_udp_server_packet(m128, akey, cbuf, static_cast<size_t>(cn));
+        assert(dec2.has_value());
+        assert(std::string(dec2->payload.begin(), dec2->payload.end()) == reply2);
+
+        // Step 6c: Evict UDP sessions (30s session cleanup / capacity eviction) while `now_ts`
+        // remains valid in the 60s SIP022 window:
+        // - Adopted `UdpFlow` socket MUST be retired immediately (open FDs return to baseline).
+        // - Replaying `pkt100` OR sending stale `packet_id=10` (< 100 - 64) MUST still be rejected!
+        // - Sending fresh `packet_id=101` on `sid` MUST seamlessly recreate the session and relay.
+        sip_udp.evict_udp_sessions_for_test();
+        for (int w = 0; w < 100 && count_open_fds() != fds_baseline; ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        assert(count_open_fds() == fds_baseline);
+
+        // Replay `pkt100` after session eviction: rejected!
+        assert(::sendto(legit_fd, pkt100.data(), pkt100.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&ss_dst), sizeof(ss_dst)) ==
+               static_cast<ssize_t>(pkt100.size()));
+        assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) < 0);
+
+        // Stale `packet_id=10` (< max_id - 64) sealed fresh with valid `now_ts`: rejected!
+        std::vector<uint8_t> pkt10;
+        const std::string msg10 = "stale-id-10";
+        assert(ss2022::seal_udp_client_packet(
+            m128, akey, {skey}, sid, 10, now_ts, "127.0.0.1", origin_port,
+            reinterpret_cast<const uint8_t*>(msg10.data()), msg10.size(), pkt10));
+        assert(::sendto(legit_fd, pkt10.data(), pkt10.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&ss_dst), sizeof(ss_dst)) ==
+               static_cast<ssize_t>(pkt10.size()));
+        assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) < 0);
+        assert(count_open_fds() == fds_baseline);
+
+        // Fresh `packet_id=101` on the same `sid`: accepted!
+        std::vector<uint8_t> pkt101;
+        const std::string msg101 = "fresh-id-101";
+        assert(ss2022::seal_udp_client_packet(
+            m128, akey, {skey}, sid, 101, now_ts, "127.0.0.1", origin_port,
+            reinterpret_cast<const uint8_t*>(msg101.data()), msg101.size(), pkt101));
+        assert(::sendto(legit_fd, pkt101.data(), pkt101.size(), 0,
+                        reinterpret_cast<const sockaddr*>(&ss_dst), sizeof(ss_dst)) ==
+               static_cast<ssize_t>(pkt101.size()));
+        on = ::recvfrom(origin_fd, obuf, sizeof(obuf), 0,
+                        reinterpret_cast<sockaddr*>(&adopted_flow_addr), &adopted_flow_len);
+        assert(on == static_cast<ssize_t>(msg101.size()));
+        assert(std::memcmp(obuf, msg101.data(), msg101.size()) == 0);
+        sip_udp.evict_udp_sessions_for_test();
+        for (int w = 0; w < 100 && count_open_fds() != fds_baseline; ++w) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        assert(count_open_fds() == fds_baseline);
+
+        // Step 6d: Classic UDP session eviction retires adopted `UdpFlow` AND preserves salt filter.
+        {
+            Ss2022Inbound cls_udp("cls-evict-udp", out, st, "aes-128-gcm");
+            assert(cls_udp.add_user({"alice@cls", "cls-evict-pw"}));
+            assert(cls_udp.listen_udp("127.0.0.1", 0));
+            const int cls_fds_base = count_open_fds();
+
+            auto cm = *ss2022::parse_method("aes-128-gcm");
+            std::vector<uint8_t> ckey;
+            std::vector<std::vector<uint8_t>> unused;
+            assert(ss2022::parse_password_keys(cm, "cls-evict-pw", ckey, unused));
+            std::vector<uint8_t> cwire;
+            const uint8_t cmsg[] = "classic-evict-msg";
+            assert(ss2022::seal_classic_udp_packet(cm, ckey, "127.0.0.1", origin_port, cmsg,
+                                                   sizeof(cmsg) - 1, cwire));
+            sockaddr_in cdst{};
+            cdst.sin_family = AF_INET;
+            cdst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            cdst.sin_port = htons(cls_udp.bound_port());
+            assert(::sendto(legit_fd, cwire.data(), cwire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&cdst), sizeof(cdst)) ==
+                   static_cast<ssize_t>(cwire.size()));
+            assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) ==
+                   static_cast<ssize_t>(sizeof(cmsg) - 1));
+            assert(count_open_fds() > cls_fds_base);
+
+            cls_udp.evict_udp_sessions_for_test();
+            for (int w = 0; w < 100 && count_open_fds() != cls_fds_base; ++w) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            assert(count_open_fds() == cls_fds_base);
+
+            // Replaying `cwire` after Classic UDP session eviction is STILL rejected!
+            assert(::sendto(legit_fd, cwire.data(), cwire.size(), 0,
+                            reinterpret_cast<const sockaddr*>(&cdst), sizeof(cdst)) ==
+                   static_cast<ssize_t>(cwire.size()));
+            assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) < 0);
+            assert(count_open_fds() == cls_fds_base);
+        }
+
+        ::close(legit_fd);
+        ::close(spoof_fd);
+        ::close(origin_fd);
     }
 
     std::printf("ss2022 landing, eih, udp, and ipv6 end-to-end tests ok\n");

@@ -1,14 +1,18 @@
 // Repeated shutdown with blocked accepts, incomplete handshakes and UDP reads.
 #include "inbound.hpp"
+#include "ss_io.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <fcntl.h>
+#include <mutex>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace kerlico;
 
@@ -83,10 +87,149 @@ static void check_failures(Outbound& outbound, Stats& stats, Transport first) {
     assert(node.listen("127.0.0.1", 0, second));
 }
 
+static std::atomic<bool> fail_pool_spawn{false};
+
+static void check_pool_spawn() {
+    if (fail_pool_spawn.exchange(false)) {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+}
+
+static void check_worker_pool_shutdown() {
+    // 1. Spawn failure with zero live workers MUST throw without leaving the task queued.
+    {
+        ss_detail::HandshakeWorkerPool pool;
+        pool.before_spawn_for_test = check_pool_spawn;
+        std::atomic<int> ran{0};
+
+        fail_pool_spawn = true;
+        bool threw = false;
+        try {
+            (void)pool.dispatch([&] { ran.fetch_add(1, std::memory_order_relaxed); });
+        } catch (const std::system_error&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(ran.load() == 0);
+
+        // Next dispatch succeeds and executes only its own task (ran == 1, not 2).
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        assert(pool.dispatch([&] {
+            ran.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(mu);
+            done = true;
+            cv.notify_all();
+        }));
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait(lock, [&] { return done; });
+        }
+        assert(ran.load() == 1);
+        pool.shutdown();
+        assert(!pool.dispatch([&] { ran.fetch_add(10, std::memory_order_relaxed); }));
+        assert(ran.load() == 1);
+    }
+
+    // 2. Spawn failure when >= 1 live warm worker already exists MUST fall back cleanly
+    //    to the existing live worker without throwing (so caller never double-closes an FD).
+    {
+        ss_detail::HandshakeWorkerPool pool;
+        pool.before_spawn_for_test = check_pool_spawn;
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool worker1_entered = false;
+        bool release_worker1 = false;
+        int completed = 0;
+
+        assert(pool.dispatch([&] {
+            std::unique_lock<std::mutex> lock(mu);
+            worker1_entered = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return release_worker1; });
+            ++completed;
+            cv.notify_all();
+        }));
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait(lock, [&] { return worker1_entered; });
+        }
+
+        // Worker 1 is busy; spawning Worker 2 fails, so Task 2 queues onto Worker 1 without throwing.
+        fail_pool_spawn = true;
+        assert(pool.dispatch([&] {
+            std::lock_guard<std::mutex> lock(mu);
+            ++completed;
+            cv.notify_all();
+        }));
+        assert(!fail_pool_spawn.load());
+
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            release_worker1 = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return completed == 2; });
+        }
+        pool.shutdown();
+    }
+
+    // 3. Concurrent `dispatch` (spanning warm workers + detached overflow > 24 workers)
+    //    racing directly against concurrent `shutdown()` calls: every accepted task must
+    //    finish before `shutdown()` returns, with zero post-shutdown execution or crashes.
+    for (int round = 0; round < 20; ++round) {
+        ss_detail::HandshakeWorkerPool pool;
+        std::atomic<int> accepted{0};
+        std::atomic<int> finished{0};
+        std::atomic<bool> shutdown_returned{false};
+        std::atomic<bool> post_shutdown_ran{false};
+
+        std::vector<std::thread> producers;
+        producers.reserve(8);
+        for (int p = 0; p < 8; ++p) {
+            producers.emplace_back([&, p] {
+                for (int k = 0; k < 10; ++k) {
+                    const bool ok = pool.dispatch([&, p, k] {
+                        if ((p + k) % 3 == 0) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(250));
+                        }
+                        if (shutdown_returned.load(std::memory_order_acquire)) {
+                            post_shutdown_ran.store(true, std::memory_order_release);
+                        }
+                        finished.fetch_add(1, std::memory_order_acq_rel);
+                    });
+                    if (ok) accepted.fetch_add(1, std::memory_order_acq_rel);
+                }
+            });
+        }
+
+        std::thread stopper1([&] {
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+            pool.shutdown();
+        });
+        std::thread stopper2([&] {
+            std::this_thread::sleep_for(std::chrono::microseconds(350));
+            pool.shutdown();
+        });
+
+        stopper1.join();
+        stopper2.join();
+        shutdown_returned.store(true, std::memory_order_release);
+        for (auto& t : producers) t.join();
+
+        assert(!post_shutdown_ran.load(std::memory_order_acquire));
+        assert(finished.load(std::memory_order_acquire) ==
+               accepted.load(std::memory_order_acquire));
+    }
+}
+
 int main() {
     Stats stats;
     Outbound outbound;
     const int initial = descriptor_count();
+    check_worker_pool_shutdown();
+    assert(descriptor_count() == initial);
     for (auto transport : {Transport::Tcp, Transport::Udp}) {
         check_failures(outbound, stats, transport);
         assert(descriptor_count() == initial);

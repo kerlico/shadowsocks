@@ -27,6 +27,7 @@ namespace kerlico {
 
 namespace ss_detail {
 class SsRelayReactor;
+struct HandshakeWorkerPool;
 }
 
 struct Ss2022Account {
@@ -54,6 +55,9 @@ public:
     // Test hook: overrides the Classic SS silent-drain handshake deadline (default 15000ms).
     void set_classic_drain_timeout_ms_for_test(int timeout_ms);
 
+    // Test hook: evicts active UDP sessions while preserving sliding replay state.
+    void evict_udp_sessions_for_test();
+
     // Set before listening to inject listener and worker start failures.
     void set_thread_start_hook_for_test(void (*hook)()) { before_thread_start_ = hook; }
 
@@ -62,7 +66,6 @@ public:
 private:
     struct AccountSnapshot;
     struct UdpState;
-    struct HandshakeWorkerPool;
 
     void rebuild_snapshot_locked();
     std::shared_ptr<const AccountSnapshot> load_snapshot();
@@ -92,13 +95,13 @@ private:
 
     // Independent TCP and UDP replay filters so high-rate UDP traffic cannot
     // evict TCP salts. Classic SS TCP uses a capacity-driven Ping-Pong Bloom
-    // filter (no 60s time eviction); SIP022 TCP and Classic SS UDP use 60s
-    // 2-generation sliding windows.
+    // filter (no 60s time eviction); SIP022 TCP and Classic SS UDP use 65s
+    // 2-generation sliding windows covering the full +-30s validity window.
     std::mutex tcp_replay_mutex_;
-    ss2022::SaltReplayFilter tcp_salt_filter_;
+    ss2022::SaltReplayFilter tcp_salt_filter_{65536, std::chrono::seconds(65)};
     ss2022::ClassicSaltBloomFilter classic_tcp_salt_filter_;
     std::mutex udp_replay_mutex_;
-    ss2022::SaltReplayFilter udp_salt_filter_;
+    ss2022::SaltReplayFilter udp_salt_filter_{65536, std::chrono::seconds(65)};
 
     std::atomic<int> classic_drain_timeout_ms_{15'000};
 
@@ -110,7 +113,7 @@ private:
     std::shared_ptr<UdpState> udp_state_;
     std::thread udp_thread_;
     std::shared_ptr<ss_detail::SsRelayReactor> reactor_;
-    std::unique_ptr<HandshakeWorkerPool> worker_pool_;
+    std::unique_ptr<ss_detail::HandshakeWorkerPool> worker_pool_;
 
     std::mutex conn_mutex_;
     std::condition_variable conn_cv_;

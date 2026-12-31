@@ -864,6 +864,7 @@ struct ClientUdpSession {
     }
 
     void clear_targets_locked();
+    void abort_targets();
 };
 
 class Ss2022UdpTargetStream : public InboundStream {
@@ -872,7 +873,7 @@ public:
 
     void configure_native_adoption(const void* owner,
                                    std::shared_ptr<ss_detail::SsRelayReactor> reactor, int udp_fd,
-                                   Method method, std::shared_ptr<ClientUdpSession> session,
+                                   Method method, std::weak_ptr<ClientUdpSession> session,
                                    const uint8_t* reply_socks_addr, size_t reply_socks_addr_len,
                                    std::function<void()> on_retire) {
         owner_ = owner;
@@ -895,7 +896,8 @@ public:
     bool try_adopt_native_udp_fd(int target_fd, const TrafficCounters& counters,
                                  int idle_timeout_sec, const uint8_t* initial_datagram,
                                  size_t initial_datagram_len) override {
-        if (target_fd < 0 || owner_ == nullptr || !reactor_ || !session_ || udp_fd_ < 0 ||
+        auto sess = session_.lock();
+        if (target_fd < 0 || owner_ == nullptr || !reactor_ || !sess || udp_fd_ < 0 ||
             reply_socks_addr_len_ == 0) {
             return false;
         }
@@ -931,12 +933,12 @@ public:
         spec.owner = owner_;
         spec.udp_fd = udp_fd_;
         spec.method = method_;
-        spec.user_key = session_->user_key;
-        spec.xchacha = session_->xchacha;
-        spec.client_session_id = session_->client_session_id;
-        spec.server_session_id = session_->server_session_id;
-        spec.server_packet_id = session_->server_packet_id;
-        spec.peer = session_->peer;
+        spec.user_key = sess->user_key;
+        spec.xchacha = sess->xchacha;
+        spec.client_session_id = sess->client_session_id;
+        spec.server_session_id = sess->server_session_id;
+        spec.server_packet_id = sess->server_packet_id;
+        spec.peer = sess->peer;
         std::memcpy(spec.socks_addr, reply_socks_addr_, reply_socks_addr_len_);
         spec.socks_addr_len = reply_socks_addr_len_;
         spec.channel = chan;
@@ -1019,21 +1021,29 @@ public:
         return true;
     }
 
-    void close_input() {
+    void abort() override {
         std::deque<std::vector<uint8_t>> drained;
         std::shared_ptr<ss_detail::UdpAdoptedChannel> chan;
+        std::shared_ptr<ss_detail::SsRelayReactor> reactor;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             closed_ = true;
             drained.swap(pending_);
             queued_bytes_ = 0;
             chan = adopted_channel_;
+            reactor = reactor_;
             ready_.notify_all();
         }
         if (chan) {
-            chan->active.store(false, std::memory_order_release);
+            if (reactor) {
+                reactor->retire_udp_channel(chan);
+            } else {
+                chan->active.store(false, std::memory_order_release);
+            }
         }
     }
+
+    void close_input() { abort(); }
 
     void set_reply(std::function<void(const uint8_t*, size_t)> fn) {
         on_reply_ = std::move(fn);
@@ -1057,7 +1067,7 @@ private:
     std::shared_ptr<ss_detail::SsRelayReactor> reactor_;
     int udp_fd_{-1};
     Method method_{};
-    std::shared_ptr<ClientUdpSession> session_;
+    std::weak_ptr<ClientUdpSession> session_;
     uint8_t reply_socks_addr_[MAX_ENCODED_SOCKS_ADDR_LEN]{};
     uint16_t reply_socks_addr_len_{0};
     std::function<void()> on_retire_;
@@ -1068,9 +1078,27 @@ void ClientUdpSession::clear_targets_locked() {
     mru[1].stream.reset();
     targets.for_each([](const ss_detail::UdpTargetWireKey&,
                         std::shared_ptr<Ss2022UdpTargetStream>& stream) {
-        if (stream) stream->close_input();
+        if (stream) stream->abort();
     });
     targets.clear();
+}
+
+void ClientUdpSession::abort_targets() {
+    std::vector<std::shared_ptr<Ss2022UdpTargetStream>> to_abort;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        mru[0].stream.reset();
+        mru[1].stream.reset();
+        to_abort.reserve(targets.size());
+        targets.for_each([&](const ss_detail::UdpTargetWireKey&,
+                             std::shared_ptr<Ss2022UdpTargetStream>& stream) {
+            if (stream) to_abort.push_back(std::move(stream));
+        });
+        targets.clear();
+    }
+    for (auto& stream : to_abort) {
+        stream->abort();
+    }
 }
 
 // ------------------------ Landing Client Streams ----------------------------
@@ -1495,78 +1523,6 @@ private:
 
 }  // namespace
 
-// Bounded LIFO reusable 1 MiB-stack handshake worker pool with automatic
-// overflow to `spawn_detached_worker` so slow anti-probing drains or blocking
-// Landing connections can never starve incoming handshakes.
-struct Ss2022Inbound::HandshakeWorkerPool {
-    static constexpr size_t kMaxWarmWorkers = 24;
-
-    std::mutex mu;
-    std::condition_variable cv;
-    bool stopping{false};
-    size_t idle_workers{0};
-    size_t warm_workers{0};
-    std::vector<std::function<void()>> queue;
-    std::vector<CompactThread> threads;
-
-    ~HandshakeWorkerPool() { shutdown(); }
-
-    void dispatch(std::function<void()> fn) {
-        bool spawn_warm = false;
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            if (!stopping) {
-                if (idle_workers > queue.size()) {
-                    queue.push_back(std::move(fn));
-                    cv.notify_all();
-                    return;
-                }
-                if (warm_workers < kMaxWarmWorkers) {
-                    ++warm_workers;
-                    queue.push_back(std::move(fn));
-                    spawn_warm = true;
-                }
-            }
-        }
-        if (spawn_warm) {
-            CompactThread t([this] { loop(); });
-            std::lock_guard<std::mutex> lock(mu);
-            threads.push_back(std::move(t));
-            return;
-        }
-        spawn_detached_worker(std::move(fn));
-    }
-
-    void shutdown() {
-        std::vector<CompactThread> to_join;
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            stopping = true;
-            to_join.swap(threads);
-            cv.notify_all();
-        }
-        for (auto& t : to_join) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-    void loop() {
-        for (;;) {
-            std::function<void()> task;
-            {
-                std::unique_lock<std::mutex> lock(mu);
-                ++idle_workers;
-                cv.wait(lock, [&] { return stopping || !queue.empty(); });
-                --idle_workers;
-                if (queue.empty()) return;
-                task = std::move(queue.back());
-                queue.pop_back();
-            }
-            if (task) task();
-        }
-    }
-};
-
 struct Ss2022Inbound::AccountSnapshot {
     struct Entry {
         std::vector<uint8_t> key;
@@ -1607,6 +1563,10 @@ struct Ss2022Inbound::UdpState {
         std::shared_ptr<ClientUdpSession> session;
     };
 
+    static constexpr auto kSessionRotateInterval = std::chrono::seconds(30);
+    static constexpr auto kReplayRotateInterval = std::chrono::seconds(65);
+    static constexpr size_t kMaxReplayPerGen = 65536;
+
     int udp_fd{-1};
     std::atomic<bool> stopping{false};
     std::mutex sessions_mutex;
@@ -1615,9 +1575,66 @@ struct Ss2022Inbound::UdpState {
     MruSession mru[2];
     std::chrono::steady_clock::time_point last_rotate{std::chrono::steady_clock::now()};
 
+    // Sliding per-session replay state persists across 30s session cleanup / capacity
+    // eviction so replayed packets remain rejected for the full +-30s (60s) SIP022 window.
+    FlatHashMap<SessionKey, ReplayWindow, SessionKeyHash> replay_curr;
+    FlatHashMap<SessionKey, ReplayWindow, SessionKeyHash> replay_prev;
+    std::chrono::steady_clock::time_point last_replay_rotate{std::chrono::steady_clock::now()};
+
     void clear_mru_locked() noexcept {
         mru[0].session.reset();
         mru[1].session.reset();
+    }
+
+    void rotate_replay_if_needed_locked(std::chrono::steady_clock::time_point now_tp) {
+        if (now_tp >= last_replay_rotate &&
+            (now_tp - last_replay_rotate) >= kReplayRotateInterval * 2) {
+            replay_curr.clear();
+            replay_prev.clear();
+            last_replay_rotate = now_tp;
+        } else if ((now_tp >= last_replay_rotate &&
+                    (now_tp - last_replay_rotate) >= kReplayRotateInterval) ||
+                   replay_curr.size() >= kMaxReplayPerGen) {
+            replay_prev = std::move(replay_curr);
+            replay_curr.clear();
+            last_replay_rotate = now_tp;
+        }
+    }
+
+    void evict_map_into_locked(
+        FlatHashMap<SessionKey, std::shared_ptr<ClientUdpSession>, SessionKeyHash>& smap,
+        std::chrono::steady_clock::time_point now_tp, bool preserve_replay,
+        std::vector<std::shared_ptr<ClientUdpSession>>& evicted_out) {
+        if (smap.empty()) return;
+        evicted_out.reserve(evicted_out.size() + smap.size());
+        smap.for_each([&](const SessionKey& key, std::shared_ptr<ClientUdpSession>& sess) {
+            if (!sess) return;
+            if (preserve_replay && sess->replay.initialized) {
+                rotate_replay_if_needed_locked(now_tp);
+                replay_curr.insert_or_assign(key, sess->replay);
+            }
+            evicted_out.push_back(std::move(sess));
+        });
+        smap.clear();
+    }
+
+    void maybe_rotate_sessions_locked(
+        std::chrono::steady_clock::time_point now_tp, bool allow_cap_rotate,
+        std::vector<std::shared_ptr<ClientUdpSession>>& evicted_out) {
+        rotate_replay_if_needed_locked(now_tp);
+        if (now_tp >= last_rotate && (now_tp - last_rotate) >= kSessionRotateInterval * 2) {
+            clear_mru_locked();
+            evict_map_into_locked(sessions_prev, now_tp, /*preserve_replay=*/true, evicted_out);
+            evict_map_into_locked(sessions_curr, now_tp, /*preserve_replay=*/true, evicted_out);
+            last_rotate = now_tp;
+        } else if ((now_tp >= last_rotate && (now_tp - last_rotate) >= kSessionRotateInterval) ||
+                   (allow_cap_rotate && sessions_curr.size() >= kMaxUdpSessionsPerGen)) {
+            clear_mru_locked();
+            evict_map_into_locked(sessions_prev, now_tp, /*preserve_replay=*/true, evicted_out);
+            sessions_prev = std::move(sessions_curr);
+            sessions_curr.clear();
+            last_rotate = now_tp;
+        }
     }
 };
 
@@ -1628,7 +1645,7 @@ Ss2022Inbound::Ss2022Inbound(std::string tag, Outbound& outbound, Stats& stats,
       stats_(stats),
       method_(std::move(method)),
       account_snapshot_(std::make_shared<AccountSnapshot>()),
-      worker_pool_(std::make_unique<HandshakeWorkerPool>()) {
+      worker_pool_(std::make_unique<ss_detail::HandshakeWorkerPool>()) {
     if (auto parsed = parse_method(method_)) cipher_kind_ = *parsed;
 }
 
@@ -1648,21 +1665,23 @@ Ss2022Inbound::~Ss2022Inbound() {
     if (udp_thread_.joinable()) udp_thread_.join();
     stop_.reset();
 
-    // 2. Wake non-adopted UDP target streams and in-progress TCP handshakes.
+    // 2. Abort UDP target streams and wake in-progress TCP handshakes.
     if (udp_state_) {
-        std::lock_guard<std::mutex> lock(udp_state_->sessions_mutex);
-        udp_state_->clear_mru_locked();
-        auto close_map = [](auto& smap) {
-            smap.for_each([](const UdpState::SessionKey&,
-                             std::shared_ptr<ClientUdpSession>& sess) {
-                if (!sess) return;
-                std::lock_guard<std::mutex> slock(sess->mutex);
-                sess->clear_targets_locked();
-            });
-            smap.clear();
-        };
-        close_map(udp_state_->sessions_curr);
-        close_map(udp_state_->sessions_prev);
+        std::vector<std::shared_ptr<ClientUdpSession>> evicted;
+        {
+            std::lock_guard<std::mutex> lock(udp_state_->sessions_mutex);
+            udp_state_->clear_mru_locked();
+            const auto now_tp = std::chrono::steady_clock::now();
+            udp_state_->evict_map_into_locked(udp_state_->sessions_prev, now_tp,
+                                              /*preserve_replay=*/false, evicted);
+            udp_state_->evict_map_into_locked(udp_state_->sessions_curr, now_tp,
+                                              /*preserve_replay=*/false, evicted);
+            udp_state_->replay_curr.clear();
+            udp_state_->replay_prev.clear();
+        }
+        for (auto& sess : evicted) {
+            if (sess) sess->abort_targets();
+        }
     }
 
     {
@@ -1840,6 +1859,25 @@ void Ss2022Inbound::set_classic_drain_timeout_ms_for_test(int timeout_ms) {
     classic_drain_timeout_ms_.store(std::max(50, timeout_ms), std::memory_order_release);
 }
 
+void Ss2022Inbound::evict_udp_sessions_for_test() {
+    auto state = udp_state_;
+    if (!state) return;
+    std::vector<std::shared_ptr<ClientUdpSession>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(state->sessions_mutex);
+        state->clear_mru_locked();
+        const auto now_tp = std::chrono::steady_clock::now();
+        state->evict_map_into_locked(state->sessions_prev, now_tp, /*preserve_replay=*/true,
+                                     evicted);
+        state->evict_map_into_locked(state->sessions_curr, now_tp, /*preserve_replay=*/true,
+                                     evicted);
+        state->last_rotate = now_tp;
+    }
+    for (auto& sess : evicted) {
+        if (sess) sess->abort_targets();
+    }
+}
+
 bool Ss2022Inbound::remove_user(const std::string& email) {
     std::lock_guard<std::mutex> lock(accounts_mutex_);
     bool removed = false;
@@ -1867,25 +1905,45 @@ template <typename Fn>
 bool Ss2022Inbound::start_worker(int fd, Fn&& task) {
     std::lock_guard<std::mutex> lock(conn_mutex_);
     if (stopping_.load(std::memory_order_acquire)) return false;
+    bool tracked_fd = false;
+    bool counted_worker = false;
     try {
-        if (fd >= 0) active_fds_.insert(fd);
+        if (fd >= 0) {
+            active_fds_.insert(fd);
+            tracked_fd = true;
+        }
         if (before_thread_start_) before_thread_start_();
+        ++active_workers_;
+        counted_worker = true;
         auto wrapped = [this, task = std::forward<Fn>(task)]() mutable {
+            struct DoneGuard {
+                Ss2022Inbound* self;
+                ~DoneGuard() {
+                    std::lock_guard<std::mutex> done(self->conn_mutex_);
+                    --self->active_workers_;
+                    self->conn_cv_.notify_all();
+                }
+            } guard{this};
             task();
-            std::lock_guard<std::mutex> done(conn_mutex_);
-            --active_workers_;
-            conn_cv_.notify_all();
         };
         if (worker_pool_) {
-            worker_pool_->dispatch(std::move(wrapped));
+            if (!worker_pool_->dispatch(std::move(wrapped))) {
+                --active_workers_;
+                if (active_workers_ == 0) conn_cv_.notify_all();
+                if (tracked_fd) active_fds_.erase(fd);
+                return false;
+            }
         } else {
             spawn_detached_worker(std::move(wrapped));
         }
     } catch (...) {
-        if (fd >= 0) active_fds_.erase(fd);
+        if (counted_worker) {
+            --active_workers_;
+            if (active_workers_ == 0) conn_cv_.notify_all();
+        }
+        if (tracked_fd) active_fds_.erase(fd);
         return false;
     }
-    ++active_workers_;
     return true;
 }
 
@@ -2123,9 +2181,18 @@ void Ss2022Inbound::handle_connection(int fd) {
     constexpr size_t kHeaderPlainLen = 1 + 8 + 2;
     constexpr size_t kSealedHeaderLen = kHeaderPlainLen + kAeadTagLen;
 
+    auto snap = load_snapshot();
+    // In SIP022 AES-128/256-GCM multi-user mode (when `serverKey` is configured or
+    // multiple users are registered), EIH authenticated under `iPSK` is mandatory:
+    // never fall back to an O(N) non-EIH `uPSK` scan or direct `iPSK` trial.
+    const bool require_eih =
+        cipher_kind_.supports_eih && (!snap->server_key.empty() || snap->entries.size() != 1);
+    const size_t min_header_bytes =
+        salt_size + (require_eih ? 16 : 0) + kSealedHeaderLen;
+
     std::vector<uint8_t> init_buf;
     init_buf.reserve(2048);
-    if (!read_into_until(fd, init_buf, salt_size + kSealedHeaderLen, hs_deadline)) {
+    if (!read_into_until(fd, init_buf, min_header_bytes, hs_deadline)) {
         abort_untracked();
         return;
     }
@@ -2133,50 +2200,34 @@ void Ss2022Inbound::handle_connection(int fd) {
     std::vector<uint8_t> salt(init_buf.begin(),
                               init_buf.begin() + static_cast<std::ptrdiff_t>(salt_size));
 
-    auto snap = load_snapshot();
-
     uint8_t plain[kHeaderPlainLen];
     const std::vector<uint8_t>* matched_key = nullptr;
     std::string matched_email;
-    size_t header_end = salt_size + kSealedHeaderLen;
+    size_t header_end = min_header_bytes;
 
-    auto try_eih = [&]() -> bool {
-        if (!cipher_kind_.supports_eih || snap->server_key.empty() ||
-            init_buf.size() < salt_size + 16 + kSealedHeaderLen) {
-            return false;
+    if (require_eih) {
+        if (!snap->server_key.empty() && !snap->index_by_hash.empty()) {
+            uint8_t id_subkey[32];
+            derive_identity_subkey(snap->server_key.data(), snap->server_key.size(), salt.data(),
+                                   salt.size(), id_subkey);
+            std::array<uint8_t, 16> user_hash{};
+            if (aes_ecb_decrypt_block(id_subkey, cipher_kind_.key_size,
+                                      init_buf.data() + salt_size, user_hash.data())) {
+                if (const size_t* idx_ptr = snap->index_by_hash.find(user_hash)) {
+                    const auto& entry = snap->entries[*idx_ptr];
+                    uint8_t subkey[32];
+                    derive_subkey(entry.key.data(), entry.key.size(), salt.data(), salt.size(),
+                                  subkey);
+                    AeadCipher attempt(cipher_kind_.kind, subkey, entry.key.size());
+                    if (attempt.open_to(0, init_buf.data() + salt_size + 16, kSealedHeaderLen,
+                                        nullptr, 0, plain)) {
+                        matched_key = &entry.key;
+                        matched_email = entry.email;
+                    }
+                }
+            }
         }
-        uint8_t id_subkey[32];
-        derive_identity_subkey(snap->server_key.data(), snap->server_key.size(), salt.data(),
-                               salt.size(), id_subkey);
-        std::array<uint8_t, 16> user_hash{};
-        if (!aes_ecb_decrypt_block(id_subkey, cipher_kind_.key_size, init_buf.data() + salt_size,
-                                   user_hash.data())) {
-            return false;
-        }
-        const size_t* idx_ptr = snap->index_by_hash.find(user_hash);
-        if (idx_ptr == nullptr) return false;
-        const auto& entry = snap->entries[*idx_ptr];
-        uint8_t subkey[32];
-        derive_subkey(entry.key.data(), entry.key.size(), salt.data(), salt.size(), subkey);
-        AeadCipher attempt(cipher_kind_.kind, subkey, entry.key.size());
-        if (attempt.open_to(0, init_buf.data() + salt_size + 16, kSealedHeaderLen, nullptr, 0,
-                            plain)) {
-            matched_key = &entry.key;
-            matched_email = entry.email;
-            header_end = salt_size + 16 + kSealedHeaderLen;
-            return true;
-        }
-        return false;
-    };
-
-    bool tried_eih = false;
-    if (cipher_kind_.supports_eih && !snap->server_key.empty() && !snap->index_by_hash.empty() &&
-        init_buf.size() >= salt_size + 16 + kSealedHeaderLen) {
-        tried_eih = true;
-        (void)try_eih();
-    }
-
-    if (matched_key == nullptr) {
+    } else {
         uint8_t subkey[32];
         const uint8_t* sealed_hdr = init_buf.data() + salt_size;
         for (const auto& entry : snap->entries) {
@@ -2185,7 +2236,6 @@ void Ss2022Inbound::handle_connection(int fd) {
             if (attempt.open_to(0, sealed_hdr, kSealedHeaderLen, nullptr, 0, plain)) {
                 matched_key = &entry.key;
                 matched_email = entry.email;
-                header_end = salt_size + kSealedHeaderLen;
                 break;
             }
         }
@@ -2196,18 +2246,8 @@ void Ss2022Inbound::handle_connection(int fd) {
             if (attempt.open_to(0, sealed_hdr, kSealedHeaderLen, nullptr, 0, plain)) {
                 matched_key = &snap->server_key;
                 matched_email = "ss2022";
-                header_end = salt_size + kSealedHeaderLen;
             }
         }
-    }
-
-    if (matched_key == nullptr && !tried_eih && cipher_kind_.supports_eih &&
-        !snap->server_key.empty()) {
-        if (!read_into_until(fd, init_buf, salt_size + 16 + kSealedHeaderLen, hs_deadline)) {
-            abort_untracked();
-            return;
-        }
-        (void)try_eih();
     }
 
     if (matched_key == nullptr) {
@@ -2316,6 +2356,24 @@ void Ss2022Inbound::serve_udp() {
 #endif
 
     int64_t last_idle_sweep_sec = now_steady_sec();
+    auto maybe_run_maintenance = [&](int64_t now_sec) {
+        if (now_sec - last_idle_sweep_sec < 15) return;
+        last_idle_sweep_sec = now_sec;
+        const auto now_tp = std::chrono::steady_clock::now();
+        std::vector<std::shared_ptr<ClientUdpSession>> evicted;
+        {
+            std::lock_guard<std::mutex> lock(state->sessions_mutex);
+            state->maybe_rotate_sessions_locked(now_tp, /*allow_cap_rotate=*/false, evicted);
+        }
+        for (auto& sess : evicted) {
+            if (sess) sess->abort_targets();
+        }
+        if (cipher_kind_.is_classic()) {
+            std::lock_guard<std::mutex> rlock(udp_replay_mutex_);
+            udp_salt_filter_.prune_idle(now_tp);
+        }
+    };
+
     while (!stopping_.load(std::memory_order_acquire) &&
            !state->stopping.load(std::memory_order_acquire)) {
         const int ufd = state->udp_fd;
@@ -2332,31 +2390,7 @@ void Ss2022Inbound::serve_udp() {
             continue;
         }
         if (pr == 0) {
-            const int64_t now_sec = now_steady_sec();
-            if (now_sec - last_idle_sweep_sec >= 15) {
-                last_idle_sweep_sec = now_sec;
-                const auto now_tp = std::chrono::steady_clock::now();
-                {
-                    std::lock_guard<std::mutex> lock(state->sessions_mutex);
-                    if (now_tp >= state->last_rotate &&
-                        (now_tp - state->last_rotate) >= std::chrono::seconds(120)) {
-                        state->clear_mru_locked();
-                        state->sessions_curr.clear();
-                        state->sessions_prev.clear();
-                        state->last_rotate = now_tp;
-                    } else if (now_tp >= state->last_rotate &&
-                               (now_tp - state->last_rotate) >= std::chrono::seconds(60)) {
-                        state->clear_mru_locked();
-                        state->sessions_prev = std::move(state->sessions_curr);
-                        state->sessions_curr.clear();
-                        state->last_rotate = now_tp;
-                    }
-                }
-                if (cipher_kind_.is_classic()) {
-                    std::lock_guard<std::mutex> rlock(udp_replay_mutex_);
-                    udp_salt_filter_.prune_idle(now_tp);
-                }
-            }
+            maybe_run_maintenance(now_steady_sec());
             continue;
         }
 
@@ -2410,6 +2444,7 @@ void Ss2022Inbound::serve_udp() {
                 break;
             }
         }
+        maybe_run_maintenance(now_steady_sec());
     }
 }
 
@@ -2488,78 +2523,82 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         parsed->timestamp = batch_wall_sec;
     }
 
-    // 1b. O(1) EIH lookup first when multi-user EIH is configured (SIP022).
-    if (!parsed.has_value() && cipher_kind_.supports_eih && !snap.server_key.empty() &&
-        !snap.index_by_hash.empty()) {
-        struct EihLookupCtx {
-            const AccountSnapshot* snap{nullptr};
-            const AccountSnapshot::Entry* matched{nullptr};
-        } lctx{&snap, nullptr};
+    // 2. SIP022 UDP authentication: in AES-128/256-GCM multi-user mode (`serverKey` set
+    //    or multiple users registered), EIH authenticated with `iPSK` is mandatory.
+    if (!cipher_kind_.is_classic()) {
+        const bool require_eih =
+            cipher_kind_.supports_eih && (!snap.server_key.empty() || snap.entries.size() != 1);
+        if (require_eih) {
+            if (!snap.server_key.empty() && !snap.index_by_hash.empty()) {
+                struct EihLookupCtx {
+                    const AccountSnapshot* snap{nullptr};
+                    const AccountSnapshot::Entry* matched{nullptr};
+                } lctx{&snap, nullptr};
 
-        auto lookup_fn = +[](void* raw_ctx,
-                             const std::array<uint8_t, 16>& h) noexcept -> const std::vector<uint8_t>* {
-            auto* c = static_cast<EihLookupCtx*>(raw_ctx);
-            const size_t* idx = c->snap->index_by_hash.find(h);
-            if (idx == nullptr) return nullptr;
-            c->matched = &c->snap->entries[*idx];
-            return &c->matched->key;
-        };
+                auto lookup_fn =
+                    +[](void* raw_ctx,
+                        const std::array<uint8_t, 16>& h) noexcept -> const std::vector<uint8_t>* {
+                    auto* c = static_cast<EihLookupCtx*>(raw_ctx);
+                    const size_t* idx = c->snap->index_by_hash.find(h);
+                    if (idx == nullptr) return nullptr;
+                    c->matched = &c->snap->entries[*idx];
+                    return &c->matched->key;
+                };
 
-        auto eih_res = open_udp_client_packet_eih_raw(
-            cipher_kind_, snap.server_key.data(), snap.server_key.size(), lookup_fn, &lctx, data,
-            length, scratch, scratch_cap);
-        if (eih_res.has_value() && lctx.matched != nullptr) {
-            matched_key = &lctx.matched->key;
-            matched_user_hash = lctx.matched->hash;
-            matched_xchacha = lctx.matched->xchacha;
-            matched_email_ptr = &lctx.matched->email;
-            parsed = eih_res->second;
-        }
-    }
-
-    // 2. Direct single-user / non-EIH key lookup fallback (SIP022).
-    if (!parsed.has_value() && !cipher_kind_.is_classic()) {
-        const size_t n_entries = snap.entries.size();
-        if (n_entries > 0) {
-            const uint32_t hinted = peer_user_hints[hint_slot];
-            if (hinted < n_entries) {
-                const auto& e = snap.entries[hinted];
-                if (auto p = open_udp_client_packet_direct_raw(
-                        cipher_kind_, e.key.data(), e.key.size(), e.xchacha.get(), data, length,
-                        scratch, scratch_cap)) {
-                    parsed = *p;
-                    matched_key = &e.key;
-                    matched_user_hash = e.hash;
-                    matched_xchacha = e.xchacha;
-                    matched_email_ptr = &e.email;
+                auto eih_res = open_udp_client_packet_eih_raw(
+                    cipher_kind_, snap.server_key.data(), snap.server_key.size(), lookup_fn, &lctx,
+                    data, length, scratch, scratch_cap);
+                if (eih_res.has_value() && lctx.matched != nullptr) {
+                    matched_key = &lctx.matched->key;
+                    matched_user_hash = lctx.matched->hash;
+                    matched_xchacha = lctx.matched->xchacha;
+                    matched_email_ptr = &lctx.matched->email;
+                    parsed = eih_res->second;
                 }
             }
-            if (!parsed.has_value()) {
-                for (size_t idx = 0; idx < n_entries; ++idx) {
-                    if (idx == hinted) continue;
-                    const auto& e = snap.entries[idx];
+        } else {
+            const size_t n_entries = snap.entries.size();
+            if (n_entries > 0) {
+                const uint32_t hinted = peer_user_hints[hint_slot];
+                if (hinted < n_entries) {
+                    const auto& e = snap.entries[hinted];
                     if (auto p = open_udp_client_packet_direct_raw(
                             cipher_kind_, e.key.data(), e.key.size(), e.xchacha.get(), data, length,
                             scratch, scratch_cap)) {
-                        peer_user_hints[hint_slot] = static_cast<uint32_t>(idx);
                         parsed = *p;
                         matched_key = &e.key;
                         matched_user_hash = e.hash;
                         matched_xchacha = e.xchacha;
                         matched_email_ptr = &e.email;
-                        break;
                     }
                 }
-            }
-        } else if (!snap.server_key.empty()) {
-            if (auto p = open_udp_client_packet_direct_raw(
-                    cipher_kind_, snap.server_key.data(), snap.server_key.size(),
-                    snap.server_xchacha.get(), data, length, scratch, scratch_cap)) {
-                parsed = *p;
-                matched_key = &snap.server_key;
-                matched_user_hash = snap.server_key_hash;
-                matched_xchacha = snap.server_xchacha;
-                matched_email_ptr = &kDefaultEmail;
+                if (!parsed.has_value()) {
+                    for (size_t idx = 0; idx < n_entries; ++idx) {
+                        if (idx == hinted) continue;
+                        const auto& e = snap.entries[idx];
+                        if (auto p = open_udp_client_packet_direct_raw(
+                                cipher_kind_, e.key.data(), e.key.size(), e.xchacha.get(), data,
+                                length, scratch, scratch_cap)) {
+                            peer_user_hints[hint_slot] = static_cast<uint32_t>(idx);
+                            parsed = *p;
+                            matched_key = &e.key;
+                            matched_user_hash = e.hash;
+                            matched_xchacha = e.xchacha;
+                            matched_email_ptr = &e.email;
+                            break;
+                        }
+                    }
+                }
+            } else if (!snap.server_key.empty()) {
+                if (auto p = open_udp_client_packet_direct_raw(
+                        cipher_kind_, snap.server_key.data(), snap.server_key.size(),
+                        snap.server_xchacha.get(), data, length, scratch, scratch_cap)) {
+                    parsed = *p;
+                    matched_key = &snap.server_key;
+                    matched_user_hash = snap.server_key_hash;
+                    matched_xchacha = snap.server_xchacha;
+                    matched_email_ptr = &kDefaultEmail;
+                }
             }
         }
     }
@@ -2569,60 +2608,97 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         return;
     }
 
-    // 3. Session lookup with 2-way MRU fast path + 2-generation FlatHashMap.
+    // 3. Session lookup + pre-peer-update replay check + 30s session rotation.
     const UdpState::SessionKey skey{matched_user_hash, parsed->client_session_id};
     std::shared_ptr<ClientUdpSession> session;
+    std::vector<std::shared_ptr<ClientUdpSession>> evicted_sessions;
     {
         std::lock_guard<std::mutex> lock(state->sessions_mutex);
         if (state->stopping.load(std::memory_order_relaxed)) return;
 
-        if (batch_tp >= state->last_rotate &&
-            (batch_tp - state->last_rotate) >= std::chrono::seconds(120)) {
-            state->clear_mru_locked();
-            state->sessions_curr.clear();
-            state->sessions_prev.clear();
-            state->last_rotate = batch_tp;
-        } else if ((batch_tp >= state->last_rotate &&
-                    (batch_tp - state->last_rotate) >= std::chrono::seconds(60)) ||
-                   state->sessions_curr.size() >= kMaxUdpSessionsPerGen) {
-            state->clear_mru_locked();
-            state->sessions_prev = std::move(state->sessions_curr);
-            state->sessions_curr.clear();
-            state->last_rotate = batch_tp;
+        state->maybe_rotate_sessions_locked(batch_tp, /*allow_cap_rotate=*/true, evicted_sessions);
+
+        bool rejected = false;
+        if (state->mru[0].session && state->mru[0].key == skey) {
+            if (!cipher_kind_.is_classic() &&
+                !state->mru[0].session->replay.accept(parsed->packet_id)) {
+                rejected = true;
+            } else {
+                session = state->mru[0].session;
+            }
+        } else if (state->mru[1].session && state->mru[1].key == skey) {
+            if (!cipher_kind_.is_classic() &&
+                !state->mru[1].session->replay.accept(parsed->packet_id)) {
+                rejected = true;
+            } else {
+                std::swap(state->mru[0], state->mru[1]);
+                session = state->mru[0].session;
+            }
+        } else if (auto* found = state->sessions_curr.find(skey)) {
+            if (!cipher_kind_.is_classic() && !(*found)->replay.accept(parsed->packet_id)) {
+                rejected = true;
+            } else {
+                session = *found;
+                state->mru[1] = std::move(state->mru[0]);
+                state->mru[0] = {skey, session};
+            }
+        } else if (auto* pfound = state->sessions_prev.find(skey)) {
+            if (!cipher_kind_.is_classic() && !(*pfound)->replay.accept(parsed->packet_id)) {
+                rejected = true;
+            } else {
+                session = *pfound;
+                state->sessions_curr.insert_or_assign(skey, session);
+                state->sessions_prev.erase(skey);
+                state->mru[1] = std::move(state->mru[0]);
+                state->mru[0] = {skey, session};
+            }
+        } else {
+            ReplayWindow initial_replay;
+            if (!cipher_kind_.is_classic()) {
+                if (auto* rcurr = state->replay_curr.find(skey)) {
+                    if (!rcurr->accept(parsed->packet_id)) {
+                        rejected = true;
+                    } else {
+                        initial_replay = *rcurr;
+                        state->replay_curr.erase(skey);
+                        state->replay_prev.erase(skey);
+                    }
+                } else if (auto* rprev = state->replay_prev.find(skey)) {
+                    if (!rprev->accept(parsed->packet_id)) {
+                        rejected = true;
+                    } else {
+                        initial_replay = *rprev;
+                        state->replay_prev.erase(skey);
+                    }
+                } else {
+                    (void)initial_replay.accept(parsed->packet_id);
+                }
+            }
+            if (!rejected) {
+                session = std::make_shared<ClientUdpSession>();
+                session->client_session_id = parsed->client_session_id;
+                uint64_t sid = 0;
+                fast_random_bytes(reinterpret_cast<uint8_t*>(&sid), sizeof(sid));
+                session->server_session_id = sid;
+                session->user_key = *matched_key;
+                session->xchacha = std::move(matched_xchacha);
+                session->email = *matched_email_ptr;
+                session->replay = initial_replay;
+                state->sessions_curr.insert_or_assign(skey, session);
+                state->mru[1] = std::move(state->mru[0]);
+                state->mru[0] = {skey, session};
+            }
         }
 
-        if (state->mru[0].session && state->mru[0].key == skey) {
-            session = state->mru[0].session;
-        } else if (state->mru[1].session && state->mru[1].key == skey) {
-            std::swap(state->mru[0], state->mru[1]);
-            session = state->mru[0].session;
-        } else if (auto* found = state->sessions_curr.find(skey)) {
-            session = *found;
-            state->mru[1] = std::move(state->mru[0]);
-            state->mru[0] = {skey, session};
-        } else if (auto* pfound = state->sessions_prev.find(skey)) {
-            session = *pfound;
-            state->sessions_curr.insert_or_assign(skey, session);
-            state->sessions_prev.erase(skey);
-            state->mru[1] = std::move(state->mru[0]);
-            state->mru[0] = {skey, session};
-        } else {
-            session = std::make_shared<ClientUdpSession>();
-            session->client_session_id = parsed->client_session_id;
-            uint64_t sid = 0;
-            fast_random_bytes(reinterpret_cast<uint8_t*>(&sid), sizeof(sid));
-            session->server_session_id = sid;
-            session->user_key = *matched_key;
-            session->xchacha = std::move(matched_xchacha);
-            session->email = *matched_email_ptr;
-            state->sessions_curr.insert_or_assign(skey, session);
-            state->mru[1] = std::move(state->mru[0]);
-            state->mru[0] = {skey, session};
+        if (!rejected && session) {
+            // Update roaming client peer ONLY after AEAD decryption and replay acceptance.
+            session->peer->store(from, static_cast<socklen_t>(from_len));
         }
     }
-
-    // Update roaming client peer atomically (zero cache-line write when IPv4 peer unchanged).
-    session->peer->store(from, static_cast<socklen_t>(from_len));
+    for (auto& ev : evicted_sessions) {
+        if (ev) ev->abort_targets();
+    }
+    if (!session) return;
 
     const uint64_t addr_hash =
         ss_detail::UdpTargetWireKey::compute_hash(parsed->socks_addr, parsed->socks_addr_len);
@@ -2633,10 +2709,6 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         bool created = false;
         {
             std::lock_guard<std::mutex> slock(session->mutex);
-            if (attempt == 0 && !cipher_kind_.is_classic() &&
-                !session->replay.accept(parsed->packet_id)) {
-                return;
-            }
             stream =
                 session->find_target_locked(parsed->socks_addr, parsed->socks_addr_len, addr_hash);
             if (!stream) {
@@ -2669,34 +2741,36 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                 };
 
                 stream->configure_native_adoption(this, reactor_, state->udp_fd, cipher_kind_,
-                                                  session, reply_addr, reply_addr_len, retire_cb);
+                                                  weak_sess, reply_addr, reply_addr_len, retire_cb);
 
                 // Fallback reply callback used only when Outbound routes UDP via a Landing proxy
                 // instead of adopting a native UDP socket.
                 Method method_copy = cipher_kind_;
                 std::vector<uint8_t> reply_addr_vec(reply_addr, reply_addr + reply_addr_len);
                 stream->set_reply(
-                    [state, session, method_copy,
+                    [state, weak_sess, method_copy,
                      reply_addr_vec = std::move(reply_addr_vec)](const uint8_t* payload,
                                                                  size_t payload_len) {
                         if (state->stopping.load(std::memory_order_relaxed) || state->udp_fd < 0) {
                             return;
                         }
+                        auto sess = weak_sess.lock();
+                        if (!sess) return;
                         thread_local AlignedRawBuf reply_slab(65'536);
                         size_t wire_len = 0;
                         if (method_copy.is_classic()) {
                             wire_len = seal_classic_udp_packet_inplace(
-                                method_copy, session->user_key.data(), session->user_key.size(),
+                                method_copy, sess->user_key.data(), sess->user_key.size(),
                                 reply_addr_vec.data(), reply_addr_vec.size(), payload, payload_len,
                                 /*payload_in_place=*/false, reply_slab.data(),
                                 reply_slab.capacity());
                         } else {
-                            const uint64_t spkt_id = session->server_packet_id->fetch_add(
+                            const uint64_t spkt_id = sess->server_packet_id->fetch_add(
                                 1, std::memory_order_relaxed);
                             wire_len = seal_udp_server_packet_inplace(
-                                method_copy, session->user_key.data(), session->user_key.size(),
-                                session->xchacha.get(), session->server_session_id, spkt_id,
-                                now_timestamp(), session->client_session_id, reply_addr_vec.data(),
+                                method_copy, sess->user_key.data(), sess->user_key.size(),
+                                sess->xchacha.get(), sess->server_session_id, spkt_id,
+                                now_timestamp(), sess->client_session_id, reply_addr_vec.data(),
                                 reply_addr_vec.size(), payload, payload_len,
                                 /*payload_in_place=*/false, reply_slab.data(),
                                 reply_slab.capacity());
@@ -2704,7 +2778,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                         if (wire_len == 0) return;
                         sockaddr_storage peer_copy{};
                         socklen_t peer_len_copy = 0;
-                        if (!session->peer->load(peer_copy, peer_len_copy) || peer_len_copy == 0) {
+                        if (!sess->peer->load(peer_copy, peer_len_copy) || peer_len_copy == 0) {
                             return;
                         }
                         (void)::sendto(state->udp_fd, reply_slab.data(), wire_len, send_flags(),
@@ -2733,6 +2807,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                 };
                 if (!start_worker(-1, std::move(task))) {
                     session->erase_target_if_same_locked(target_key, raw_stream);
+                    stream->abort();
                     return;
                 }
                 created = true;
@@ -2743,6 +2818,7 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
         if (stream->push(parsed->payload, parsed->payload_len, batch_steady_sec)) return;
 
         // Target socket was retired concurrently; evict stale entry and dial fresh once.
+        stream->abort();
         ss_detail::UdpTargetWireKey stale_key(parsed->socks_addr, parsed->socks_addr_len,
                                               addr_hash);
         std::lock_guard<std::mutex> slock(session->mutex);
