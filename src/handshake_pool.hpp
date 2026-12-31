@@ -16,16 +16,6 @@ namespace kerlico::ss_detail {
 struct HandshakeWorkerPool {
     static constexpr size_t kMaxWarmWorkers = 24;
 
-    std::mutex mu;
-    std::condition_variable cv;
-    bool stopping{false};
-    size_t idle_workers{0};
-    size_t live_workers{0};
-    size_t spawning_workers{0};
-    size_t detached_workers{0};
-    size_t joining_calls{0};
-    std::vector<std::function<void()>> queue;
-    std::vector<CompactThread> threads;
     void (*before_spawn_for_test)(){nullptr};
 
     HandshakeWorkerPool() { threads.reserve(kMaxWarmWorkers); }
@@ -58,89 +48,96 @@ struct HandshakeWorkerPool {
             }
         }
 
-        if (spawn_warm) {
-            CompactThread t;
-            try {
-                if (before_spawn_for_test) before_spawn_for_test();
-                t = CompactThread([this] { loop(); });
-            } catch (...) {
-                std::lock_guard<std::mutex> lock(mu);
-                --spawning_workers;
-                --live_workers;
-                if (!stopping && live_workers > 0) {
-                    queue.push_back(std::move(fn));
-                    cv.notify_all();
-                    return true;
-                }
-                cv.notify_all();
-                throw;
-            }
+        return spawn_warm ? start_warm(std::move(fn)) : start_overflow(std::move(fn));
+    }
 
+    void shutdown() {
+        std::vector<CompactThread> to_join;
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            if (stopping) {
+                cv.wait(lock, [&] { return joined; });
+                return;
+            }
+            // The first caller owns all joins. Other callers wait until
+            // overflow tasks have released their captures as well.
+            stopping = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return spawning_workers == 0; });
+            to_join.swap(threads);
+        }
+        for (auto& thread : to_join) {
+            if (thread.joinable()) thread.join();
+        }
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return detached_workers == 0; });
+        joined = true;
+        cv.notify_all();
+    }
+
+private:
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stopping{false};
+    size_t idle_workers{0};
+    size_t live_workers{0};
+    size_t spawning_workers{0};
+    size_t detached_workers{0};
+    bool joined{false};
+    std::vector<std::function<void()>> queue;
+    std::vector<CompactThread> threads;
+
+    bool start_warm(std::function<void()> fn) {
+        CompactThread thread;
+        try {
+            if (before_spawn_for_test) before_spawn_for_test();
+            thread = CompactThread([this] { loop(); });
+        } catch (...) {
             std::lock_guard<std::mutex> lock(mu);
             --spawning_workers;
-            threads.push_back(std::move(t));
-            if (stopping) {
-                cv.notify_all();
-                return false;
-            }
-            queue.push_back(std::move(fn));
+            --live_workers;
             cv.notify_all();
+            // Concurrent reservations can all fail. Only a published worker
+            // guarantees that an accepted fallback task will run.
+            if (stopping || threads.empty()) throw;
+            queue.push_back(std::move(fn));
             return true;
         }
 
+        std::lock_guard<std::mutex> lock(mu);
+        --spawning_workers;
+        threads.push_back(std::move(thread));
+        cv.notify_all();
+        if (stopping) return false;
+        queue.push_back(std::move(fn));
+        return true;
+    }
+
+    void finish_overflow() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (--detached_workers == 0 && stopping) cv.notify_all();
+    }
+
+    bool start_overflow(std::function<void()> fn) {
         try {
             if (before_spawn_for_test) before_spawn_for_test();
-            auto detached_fn = [this, fn = std::move(fn)]() mutable {
-                struct DetachedGuard {
-                    HandshakeWorkerPool* pool;
-                    ~DetachedGuard() {
-                        std::lock_guard<std::mutex> lock(pool->mu);
-                        --pool->detached_workers;
-                        if (pool->stopping && pool->detached_workers == 0) {
-                            pool->cv.notify_all();
-                        }
-                    }
-                } guard{this};
-                try {
-                    if (fn) fn();
-                } catch (...) {
-                }
-            };
-            spawn_detached_worker(std::move(detached_fn));
+            spawn_detached_worker([this, fn = std::move(fn)]() mutable {
+                run_task(fn);
+                fn = nullptr;
+                finish_overflow();
+            });
             return true;
         } catch (...) {
-            std::lock_guard<std::mutex> lock(mu);
-            --detached_workers;
-            if (stopping && detached_workers == 0) cv.notify_all();
+            finish_overflow();
             throw;
         }
     }
 
-    void shutdown() {
-        for (;;) {
-            std::vector<CompactThread> to_join;
-            {
-                std::unique_lock<std::mutex> lock(mu);
-                stopping = true;
-                cv.notify_all();
-                cv.wait(lock, [&] { return spawning_workers == 0; });
-                if (threads.empty()) {
-                    cv.wait(lock, [&] {
-                        return spawning_workers == 0 && joining_calls == 0 &&
-                               detached_workers == 0 && live_workers == 0 && threads.empty();
-                    });
-                    return;
-                }
-                to_join.swap(threads);
-                ++joining_calls;
-                cv.notify_all();
-            }
-            for (auto& t : to_join) {
-                if (t.joinable()) t.join();
-            }
-            std::lock_guard<std::mutex> lock(mu);
-            --joining_calls;
-            cv.notify_all();
+    static void run_task(std::function<void()>& task) noexcept {
+        try {
+            if (task) task();
+        } catch (...) {
+            // Task-local guards release registrations on failure.
         }
     }
 
@@ -160,12 +157,7 @@ struct HandshakeWorkerPool {
                 task = std::move(queue.back());
                 queue.pop_back();
             }
-            if (task) {
-                try {
-                    task();
-                } catch (...) {
-                }
-            }
+            run_task(task);
         }
     }
 };

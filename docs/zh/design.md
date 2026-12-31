@@ -96,7 +96,7 @@ sequenceDiagram
     end
 ```
 
-`HandshakeWorkerPool` 最多保留 24 个常驻 `CompactThread` 工作线程，超出后启动分离线程。两者均申请 1 MiB 栈。`SsRelayReactor` 接管套接字对后，握手工作线程即可处理其他任务。24 个线程的限制仅适用于常驻池。
+`HandshakeWorkerPool` 最多保留 24 个常驻 `CompactThread` 工作线程，超出后启动分离线程。两者均申请 1 MiB 栈。`SsRelayReactor` 接管套接字对后，握手工作线程即可处理其他任务。启动失败时，只有已启动的常驻线程能接手任务。并发预留的线程名额不能接收任务。首个关闭调用方等待常驻线程退出、分离线程释放任务捕获的资源，其他调用方等待同一个完成信号。
 
 ```mermaid
 stateDiagram-v2
@@ -190,7 +190,7 @@ flowchart LR
 | `ss2022_landing` | TCP 和 UDP 重放隔离、反射拒绝、多用户 EIH，以及拒绝伪造或缺失的 EIH |
 | `ss2022_landing` | SIP022 UDP 应答地址保护、会话淘汰后保留重放记录、`UdpFlow` 清理，以及处理 `8 KiB` 数据报和超大发送触发 `EMSGSIZE` 后继续接收数据 |
 | `ss2022_landing` | 原生事件循环接管、HTTP `Host` 嗅探、精确的 `Stats` 计数和慢对端下的 `2 MiB` 背压 |
-| `ss2022_shutdown` | `HandshakeWorkerPool` 线程启动失败回滚与回退、并发分发和关闭、多个未完成握手、TCP 与 UDP 关闭、监听及工作线程启动失败、描述符无泄漏 |
+| `ss2022_shutdown` | `HandshakeWorkerPool` 并发启动失败、由已启动线程接手任务、并发分发和关闭、多个未完成握手、TCP 与 UDP 关闭、监听及工作线程启动失败、描述符无泄漏 |
 
 ## 10. 性能
 
