@@ -1,6 +1,3 @@
-// Shadowsocks module entry point: SIP022 (`ss2022`) and classic AEAD
-// (`ss` / `shadowsocks`) inbounds and landings. See docs/architecture.md.
-
 #include "kerlico/module/module.hpp"
 #include "inbound.hpp"
 #include "ss2022.hpp"

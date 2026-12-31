@@ -1,6 +1,6 @@
 // Repeated shutdown with blocked accepts, incomplete handshakes and UDP reads.
 #include "inbound.hpp"
-#include "ss_io.hpp"
+#include "handshake_pool.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>

@@ -545,7 +545,7 @@ void fast_random_bytes(uint8_t* out, size_t len) noexcept {
 void hash_keyed_salt_128(const uint8_t seed[16], const uint8_t* data, size_t len,
                          uint64_t& h0_out, uint64_t& h1_out) noexcept {
     // Fast keyed 128-bit SipHash-like / BLAKE3-keyed digest: `blake3_hasher_init_keyed`
-    // processes any 1..64 B salt in a single 64-byte compression block!
+    // processes any 1..64 B salt in a single 64-byte compression block.
     uint8_t key32[32];
     std::memcpy(key32, seed, 16);
     std::memcpy(key32 + 16, seed, 16);

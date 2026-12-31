@@ -32,7 +32,7 @@ struct HandshakeWorkerPool;
 
 struct Ss2022Account {
     std::string email;
-    std::string key_hex;  // base64 or hex raw key (or `iPSK:uPSK` for EIH)
+    std::string key_hex;  // Classic password, SIP022 raw key (hex/base64), or EIH chain.
 };
 
 class Ss2022Inbound {
@@ -127,7 +127,7 @@ struct Ss2022LandingConfig {
     std::string address;
     uint16_t port{};
     std::string method;
-    std::string password;  // base64 or hex key (or `iPSK:uPSK` for EIH)
+    std::string password;  // Classic password, SIP022 raw key (hex/base64), or EIH chain.
     std::shared_ptr<DnsResolver> dns;
 };
 

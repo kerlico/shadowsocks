@@ -258,13 +258,13 @@ int main() {
         assert(!filter.check_and_insert(s1, t0));  // immediate replay rejected
         assert(filter.check_and_insert(s2, t0));
         assert(filter.check_and_insert(s3, t0));
-        // 4th insert rotates gen 1 -> prev; s1..s3 MUST still be rejected!
+        // 4th insert rotates gen 1 -> prev; s1..s3 MUST still be rejected.
         assert(filter.check_and_insert(s4, t0));
         assert(!filter.check_and_insert(s1, t0));
         assert(!filter.check_and_insert(s2, t0));
         assert(!filter.check_and_insert(s3, t0));
         assert(!filter.check_and_insert(s4, t0));
-        // Time-based rotation at +61s moves gen 2 -> prev; s4 MUST still be rejected!
+        // Time-based rotation at +61s moves gen 2 -> prev; s4 MUST still be rejected.
         auto t1 = t0 + std::chrono::seconds(61);
         assert(filter.check_and_insert(s5, t1));
         assert(!filter.check_and_insert(s4, t1));
@@ -335,7 +335,7 @@ int main() {
             assert(bloom.check_and_insert(s));
             assert(!bloom.check_and_insert(s));  // immediate replay rejected
         }
-        // Trigger rotation gen 1 -> prev; all 8 salts from gen 1 MUST remain rejected!
+        // Trigger rotation gen 1 -> prev; all 8 salts from gen 1 MUST remain rejected.
         for (uint32_t i = 8; i < 16; ++i) {
             assert(bloom.check_and_insert(make_salt(i)));
         }
@@ -359,7 +359,7 @@ int main() {
         const uint64_t sess_c = 0xCCCCULL;
         assert(replay.accept(sess_a, 10));
         assert(replay.accept(sess_b, 20));
-        // Interleaved packets on both A and B reject duplicates!
+        // Interleaved packets on both A and B reject duplicates.
         assert(!replay.accept(sess_a, 10));
         assert(!replay.accept(sess_b, 20));
         assert(replay.accept(sess_a, 11));
