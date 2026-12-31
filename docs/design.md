@@ -96,7 +96,7 @@ sequenceDiagram
     end
 ```
 
-`HandshakeWorkerPool` keeps up to 24 warm `CompactThread` workers and starts detached workers for overflow. Both request 1 MiB stacks. Adoption by `SsRelayReactor` releases the handshake worker for other work. The 24-worker limit applies only to the warm pool.
+`HandshakeWorkerPool` keeps up to 24 warm `CompactThread` workers and starts detached workers for overflow. Both request 1 MiB stacks. Adoption by `SsRelayReactor` releases the handshake worker for other work. A failed launch can queue its task only when a warm worker has already started. Concurrent reservations alone cannot accept work. The first shutdown caller joins the warm workers and waits for overflow tasks to release their captures. Other callers wait for the same completion signal.
 
 ```mermaid
 stateDiagram-v2
@@ -190,7 +190,7 @@ Use a UTF-8 password for classic AEAD. For SIP022, encode raw keys in Base64 or 
 | `ss2022_landing` | TCP and UDP replay isolation, reflection rejection, multi-user EIH and rejection of forged or missing EIH |
 | `ss2022_landing` | SIP022 UDP return-address protection, replay history after session eviction, `UdpFlow` retirement and continued reception after `8 KiB` datagrams and oversized sends that return `EMSGSIZE` |
 | `ss2022_landing` | Native reactor adoption, HTTP `Host` sniffing, exact `Stats` accounting and `2 MiB` of backpressure with a slow peer |
-| `ss2022_shutdown` | `HandshakeWorkerPool` spawn-failure rollback/fallback and concurrent dispatch/shutdown, concurrent incomplete handshakes, TCP and UDP shutdown, listener and worker launch failures, zero descriptor leaks |
+| `ss2022_shutdown` | `HandshakeWorkerPool` concurrent startup failures, fallback to a running worker and concurrent dispatch/shutdown, concurrent incomplete handshakes, TCP and UDP shutdown, listener and worker launch failures, zero descriptor leaks |
 
 ## 10. Performance
 

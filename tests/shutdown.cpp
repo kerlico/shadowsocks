@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <cassert>
+#include <barrier>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -95,8 +96,34 @@ static void check_pool_spawn() {
     }
 }
 
+// No worker has completed startup. Neither launch may transfer a task to
+// the other merely because its thread slot is reserved.
+static void check_concurrent_start_failure() {
+    ss_detail::HandshakeWorkerPool pool;
+    pool.before_spawn_for_test = [] {
+        static std::barrier rendezvous(2);
+        rendezvous.arrive_and_wait();
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    };
+
+    std::atomic<int> accepted{0};
+    std::atomic<int> ran{0};
+    auto submit = [&] {
+        try {
+            if (pool.dispatch([&] { ++ran; })) ++accepted;
+        } catch (const std::system_error&) {
+        }
+    };
+    std::thread first(submit);
+    std::thread second(submit);
+    first.join();
+    second.join();
+    pool.shutdown();
+    assert(accepted == 0 && ran == 0);
+}
+
 static void check_worker_pool_shutdown() {
-    // 1. Spawn failure with zero live workers MUST throw without leaving the task queued.
+    // With no warm worker, the caller retains the task on startup failure.
     {
         ss_detail::HandshakeWorkerPool pool;
         pool.before_spawn_for_test = check_pool_spawn;
@@ -112,7 +139,7 @@ static void check_worker_pool_shutdown() {
         assert(threw);
         assert(ran.load() == 0);
 
-        // Next dispatch succeeds and executes only its own task (ran == 1, not 2).
+        // A retry runs only its own task.
         std::mutex mu;
         std::condition_variable cv;
         bool done = false;
@@ -132,8 +159,7 @@ static void check_worker_pool_shutdown() {
         assert(ran.load() == 1);
     }
 
-    // 2. Spawn failure when >= 1 live warm worker already exists MUST fall back cleanly
-    //    to the existing live worker without throwing (so caller never double-closes an FD).
+    // A running worker can accept the task when another launch fails.
     {
         ss_detail::HandshakeWorkerPool pool;
         pool.before_spawn_for_test = check_pool_spawn;
@@ -157,7 +183,7 @@ static void check_worker_pool_shutdown() {
             cv.wait(lock, [&] { return worker1_entered; });
         }
 
-        // Worker 1 is busy; spawning Worker 2 fails, so Task 2 queues onto Worker 1 without throwing.
+        // The busy worker will drain the queued task after release.
         fail_pool_spawn = true;
         assert(pool.dispatch([&] {
             std::lock_guard<std::mutex> lock(mu);
@@ -175,9 +201,7 @@ static void check_worker_pool_shutdown() {
         pool.shutdown();
     }
 
-    // 3. Concurrent `dispatch` (spanning warm workers + detached overflow > 24 workers)
-    //    racing directly against concurrent `shutdown()` calls: every accepted task must
-    //    finish before `shutdown()` returns, with zero post-shutdown execution or crashes.
+    // Both shutdown callers must observe completion of every accepted task.
     for (int round = 0; round < 20; ++round) {
         ss_detail::HandshakeWorkerPool pool;
         std::atomic<int> accepted{0};
@@ -228,6 +252,7 @@ int main() {
     Stats stats;
     Outbound outbound;
     const int initial = descriptor_count();
+    check_concurrent_start_failure();
     check_worker_pool_shutdown();
     assert(descriptor_count() == initial);
     for (auto transport : {Transport::Tcp, Transport::Udp}) {
