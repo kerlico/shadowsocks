@@ -128,6 +128,12 @@ bool validate_socks_address_wire(const uint8_t* data, size_t length, size_t& add
 
 // The timestamp window the server and client accept (seconds either direction).
 constexpr uint64_t TIMESTAMP_MAX_DIFF = 30;
+
+inline bool timestamp_valid(uint64_t stamp, uint64_t now) noexcept {
+    return now > stamp ? (now - stamp <= TIMESTAMP_MAX_DIFF)
+                       : (stamp - now <= TIMESTAMP_MAX_DIFF);
+}
+
 // Padding cap for request headers (MAX_PADDING_SIZE in protocol/v2.rs).
 constexpr size_t MAX_PADDING_SIZE = 900;
 
@@ -589,7 +595,7 @@ private:
                 new_fps = static_cast<uint64_t*>(
                     ::operator new[](new_cap * sizeof(uint64_t), std::align_val_t{64}));
                 // Only the small tier (< full_cap) needs to retain raw 32-bit bucket indices
-                // for its single upgrade to `full_cap`, saving 1 MiB at `full_cap`!
+                // for its single upgrade to `full_cap`, saving 1 MiB at `full_cap`.
                 if (new_cap < full_cap) {
                     new_idxs = static_cast<uint32_t*>(
                         ::operator new[](new_cap * sizeof(uint32_t), std::align_val_t{64}));

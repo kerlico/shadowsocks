@@ -1,5 +1,5 @@
 # kerlico/shadowsocks — builds standalone (top level) or as a submodule of kerlico/kerlico.
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22)
 project(kerlico-shadowsocks LANGUAGES C CXX)
 
 if(PROJECT_IS_TOP_LEVEL)
@@ -10,6 +10,8 @@ option(KERLICO_BUILD_TESTS "Build protocol tests" ON)
 add_library(kerlico-shadowsocks STATIC
   src/ss2022.cpp
   src/inbound.cpp
+  src/tcp_inbound.cpp
+  src/landing.cpp
   src/module.cpp)
 target_include_directories(kerlico-shadowsocks PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kerlico-shadowsocks PUBLIC kerlico-module kerlico-blake3 PRIVATE kerlico-crypto pthread)
@@ -23,7 +25,7 @@ endif()
 
 if(KERLICO_BUILD_TESTS)
   kerlico_add_test(ss2022 SOURCES tests/ss2022.cpp LIBS kerlico-shadowsocks kerlico-crypto)
-  kerlico_add_test(ss2022_inbound SOURCES tests/inbound.cpp LIBS kerlico-shadowsocks kerlico-crypto)
-  kerlico_add_test(ss2022_landing SOURCES tests/landing.cpp LIBS kerlico-shadowsocks kerlico-crypto)
-  kerlico_add_test(ss2022_shutdown SOURCES tests/shutdown.cpp LIBS kerlico-shadowsocks kerlico-crypto)
+  kerlico_add_test(ss2022_inbound SOURCES tests/inbound.cpp LIBS kerlico-shadowsocks)
+  kerlico_add_test(ss2022_landing SOURCES tests/landing.cpp LIBS kerlico-shadowsocks)
+  kerlico_add_test(ss2022_shutdown SOURCES tests/shutdown.cpp LIBS kerlico-shadowsocks)
 endif()

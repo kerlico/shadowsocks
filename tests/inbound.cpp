@@ -1,9 +1,8 @@
-// ss2022 inbound end-to-end: a hand-rolled SIP022 client (following the
-// official wire format) talks to the inbound node, relays through a TCP
-// echo, and a stale timestamp or bad key is rejected.
+// Verify UDP receive buffer reuse and the TCP relay with a SIP022 client.
 
 #include "inbound.hpp"
 #include "ss2022.hpp"
+#include "ss_udp_batch.hpp"
 
 #include <arpa/inet.h>
 #include <cassert>
@@ -20,6 +19,33 @@ using namespace kerlico;
 using namespace kerlico::ss2022;
 
 namespace {
+
+void test_udp_batch_reuse() {
+    int pair[2];
+    assert(::socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
+    ss_detail::UdpReceiveBatch batch;
+    uint8_t next = 1;
+    auto visit = [&](const uint8_t* data, size_t size, const sockaddr_storage&, socklen_t) {
+        assert(size == 1 && *data == next);
+        ++next;
+    };
+
+    // A short batch consumes each queued datagram exactly once. Reusing
+    // the first slot must deliver only the new payload.
+    for (uint8_t value = 1; value <= 2; ++value) {
+        assert(::send(pair[0], &value, 1, 0) == 1);
+    }
+    assert(!batch.receive(pair[1], visit));
+    assert(next == 3);
+    assert(!batch.receive(pair[1], visit));
+    assert(next == 3);
+    const uint8_t last = 3;
+    assert(::send(pair[0], &last, 1, 0) == 1);
+    assert(!batch.receive(pair[1], visit));
+    assert(next == 4);
+    ::close(pair[0]);
+    ::close(pair[1]);
+}
 
 uint16_t free_port() {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -266,6 +292,7 @@ uint16_t start_echo() {
 }  // namespace
 
 int main() {
+    test_udp_batch_reuse();
     uint16_t echo_port = start_echo();
     uint16_t ss_port = free_port();
 

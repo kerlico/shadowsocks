@@ -1,13 +1,5 @@
-// SS2022 Inbound <-> SS2022 Landing Client end-to-end tests:
-// - All 3 SIP022 ciphers:
-//     * 2022-blake3-aes-128-gcm (base64 key)
-//     * 2022-blake3-aes-256-gcm (base64 key)
-//     * 2022-blake3-chacha20-poly1305 (base64 key)
-// - Both Transport::Tcp (including >40 KB multi-chunk & partial 2-byte reads,
-//   domain ATYP=0x03 preservation) and Transport::Udp (multiple datagrams)
-// - Multi-user EIH (`iPSK:uPSK`) over both TCP and UDP
-// - IPv6 (`::1`, IPV6_V6ONLY=1) over both TCP and UDP
-// - Multi-landing failover on dead port via Outbound.
+// Exercise SIP022 and classic AEAD over TCP and UDP through local inbounds
+// and landings, including dynamic accounts, relay handoff and failover.
 
 #include "inbound.hpp"
 #include "ss2022.hpp"
@@ -207,7 +199,7 @@ uint16_t start_udp_echo_v6() {
 
 void read_all_exact(InboundStream& stream, uint8_t* out, size_t expected) {
     size_t got = 0;
-    // Read the first 2 bytes separately to exercise sub-chunk partial read buffering!
+    // Read the first 2 bytes separately to exercise sub-chunk partial read buffering.
     if (expected > 2) {
         size_t n = stream.read(out, 2);
         assert(n > 0 && n <= 2);
@@ -217,6 +209,21 @@ void read_all_exact(InboundStream& stream, uint8_t* out, size_t expected) {
         size_t n = stream.read(out + got, expected - got);
         assert(n > 0);
         got += n;
+    }
+}
+
+// A SIP022 dial sends the request header before returning the stream.
+// The peer can close before the first write or during the following read.
+// Dial errors remain outside this check. No application byte may come back.
+void assert_tcp_rejected(InboundStream& stream, uint8_t byte) {
+    try {
+        const size_t written = stream.write(&byte, 1);
+        assert(written == 1);
+        uint8_t reply = 0;
+        const size_t received = stream.read(&reply, 1);
+        assert(received == 0);
+    } catch (const OpenError& error) {
+        assert(error.kind == OpenError::Kind::Transport);
     }
 }
 
@@ -426,9 +433,8 @@ void test_eih_multiuser(const std::string& method, const std::string& server_b64
     assert(stats.get("user>>>alice@eih>>>traffic>>>uplink") >= std::strlen("alice-eih-tcp"));
     assert(stats.get("user>>>bob@eih>>>traffic>>>uplink") >= std::strlen("bob-eih-udp"));
 
-    // Multi-user UDP session isolation (shadowsocks-rust#1516): Alice and Bob use
-    // the EXACT SAME client_session_id and packet_id=1 on the same UDP inbound;
-    // both MUST be accepted independently with isolated replay windows.
+    // Each user's replay window must accept its own first packet even when
+    // both use the same client_session_id and packet_id=1 (shadowsocks-rust#1516).
     {
         auto parsed_m = ss2022::parse_method(method);
         assert(parsed_m.has_value());
@@ -474,27 +480,13 @@ void test_eih_multiuser(const std::string& method, const std::string& server_b64
         send_and_recv(akey, colliding_sid, 1, "alice-isolated-udp");
         send_and_recv(bkey, colliding_sid, 1, "bob-isolated-udp");
 
-        // Multi-user EIH strict enforcement (TCP & UDP):
-        // 1) Non-EIH request with valid `alice_uPSK` alone (omitting `iPSK`) MUST be rejected
-        //    rather than falling back to an O(N) `uPSK` scan.
-        // 2) Forged `iPSK` (`bob_uPSK:alice_uPSK`) MUST be rejected.
-        // 3) Forged EIH block (bit-flipped EIH or EIH pointing to `bob` with `alice` body)
-        //    MUST be rejected in O(1).
+        // A configured identity key requires EIH even for a known user.
         for (const std::string& bad_pw :
              {alice_b64, bob_b64 + std::string(":") + alice_b64, server_b64}) {
             auto bad_dial =
                 make_ss2022_landing({"127.0.0.1", tcp_port, method, bad_pw, nullptr});
             auto s = bad_dial(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
-            const uint8_t probe = 0x55;
-            (void)s->write(&probe, 1);
-            bool rejected = false;
-            try {
-                uint8_t out_b = 0;
-                if (s->read(&out_b, 1) == 0) rejected = true;
-            } catch (const OpenError&) {
-                rejected = true;
-            }
-            assert(rejected);
+            assert_tcp_rejected(*s, 0x55);
         }
 
         // Raw TCP forged EIH: valid `iPSK` encrypting `bob`'s identity hash while the
@@ -561,7 +553,7 @@ void test_eih_multiuser(const std::string& method, const std::string& server_b64
             ::close(cfd);
         }
 
-        // UDP forged / omitted EIH packets MUST all be silently dropped.
+        // Missing or invalid identity headers must not produce UDP replies.
         {
             int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
             assert(fd >= 0);
@@ -625,7 +617,7 @@ int main() {
     test_cipher_tcp_and_udp("2022-blake3-aes-256-gcm", kKey32A_B64, tcp_echo, udp_echo);
     test_cipher_tcp_and_udp("2022-blake3-chacha20-poly1305", kKey32A_B64, tcp_echo, udp_echo);
 
-    // 1b. All 3 Classic Shadowsocks AEAD (SIP004) ciphers over TCP + UDP + multi-user + replay!
+    // 1b. All 3 Classic Shadowsocks AEAD (SIP004) ciphers over TCP + UDP + multi-user + replay.
     test_cipher_tcp_and_udp("aes-128-gcm", "classic-pass-128", tcp_echo, udp_echo);
     test_cipher_tcp_and_udp("aes-256-gcm", "classic-pass-256", tcp_echo, udp_echo);
     test_cipher_tcp_and_udp("chacha20-ietf-poly1305", "classic-pass-chacha", tcp_echo, udp_echo);
@@ -638,7 +630,7 @@ int main() {
         tcp_in.set_classic_drain_timeout_ms_for_test(250);
         assert(tcp_in.add_user({"alice@ss", "alice-secret-pw"}));
         assert(tcp_in.add_user({"bob@ss", "bob-secret-pw"}));
-        // Duplicate key assigned to a different email MUST be rejected (not clobber alice).
+        // A duplicate key under a different email must leave the original account intact.
         assert(!tcp_in.add_user({"charlie@ss", "alice-secret-pw"}));
         // Re-adding the same email with its own key remains allowed.
         assert(tcp_in.add_user({"alice@ss", "alice-secret-pw"}));
@@ -666,8 +658,8 @@ int main() {
         assert(stats.get("user>>>alice@ss>>>traffic>>>uplink") >= 19);
         assert(stats.get("user>>>bob@ss>>>traffic>>>uplink") >= 17);
 
-        // Fix 1: Classic SS auth failure MUST silently drain until deadline (no immediate
-        // SO_LINGER(0) RST oracle at the 34B/50B boundary) and close cleanly on EOF.
+        // Classic authentication failure drains until the deadline or EOF. A reset
+        // at the 34 B or 50 B boundary would expose the point of rejection.
         {
             int pfd = ::socket(AF_INET, SOCK_STREAM, 0);
             assert(pfd >= 0);
@@ -730,8 +722,7 @@ int main() {
             writer.join();
         }
 
-        // Fix 2a: Classic SS landing MUST coalesce SOCKS5_ADDR + first payload into chunk 0
-        // (single first wire packet rather than isolated address-only packet).
+        // The first classic TCP chunk must carry both SOCKS5_ADDR and the initial payload.
         {
             int cap_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
             assert(cap_lfd >= 0);
@@ -783,7 +774,7 @@ int main() {
             assert(chunk0_len == 7 + http_req.size());
         }
 
-        // Fix 2b: Server-first protocol (SSH/SMTP banner) over Classic SS landing MUST NOT deadlock.
+        // A server-first banner must arrive even when the client has no payload to write.
         {
             int srv_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
             assert(srv_lfd >= 0);
@@ -817,7 +808,7 @@ int main() {
             srv_thread.join();
         }
 
-        // Fix 3: Classic SS TCP replay rejected, and TCP/UDP replay filters are independent!
+        // Classic SS TCP replay rejected, and TCP/UDP replay filters are independent.
         {
             auto cm = *ss2022::parse_method("aes-256-gcm");
             std::vector<uint8_t> key;
@@ -843,8 +834,7 @@ int main() {
             assert(enc.seal_to(0, len_p, 2, nullptr, 0, tcp_wire.data() + 32));
             assert(enc.seal_to(1, chunk0.data(), chunk0.size(), nullptr, 0, tcp_wire.data() + 50));
 
-            // First, send a valid UDP packet on the SAME inbound using the EXACT SAME salt:
-            // this inserts `fixed_salt` into `udp_salt_filter_` ONLY.
+            // The same salt is valid once for UDP and once for TCP on this inbound.
             {
                 std::vector<uint8_t> udp_wire(32 + chunk0.size() + 16);
                 std::memcpy(udp_wire.data(), fixed_salt.data(), 32);
@@ -872,7 +862,7 @@ int main() {
                 ::close(ufd);
             }
 
-            // Now send the TCP handshake with `fixed_salt`: MUST succeed (independent TCP filter!).
+            // The UDP filter must not consume the first TCP use of fixed_salt.
             auto run_tcp_wire = [&]() -> ssize_t {
                 int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
                 assert(cfd >= 0);
@@ -890,12 +880,11 @@ int main() {
                 return n;
             };
             assert(run_tcp_wire() > 0);
-            // Replaying the exact same TCP handshake MUST be rejected (0 bytes EOF)!
+            // The second TCP use must end with EOF and no payload.
             assert(run_tcp_wire() == 0);
         }
 
-        // Fix 4: Reflection attack (server echoes client's own request_salt + stream back)
-        // MUST be rejected by Ss2022TcpLandingStream for both Classic SS and SIP022!
+        // Both classic and SIP022 clients reject a response that reflects the request salt.
         for (const auto& [m_name, m_key] : std::vector<std::pair<std::string, std::string>>{
                  {"aes-256-gcm", "alice-secret-pw"},
                  {"2022-blake3-aes-256-gcm", kKey32A_B64}}) {
@@ -913,7 +902,7 @@ int main() {
             assert(rejected);
         }
 
-        // Classic UDP salt replay: replaying the exact same wire packet must be dropped!
+        // Classic UDP salt replay: replaying the exact same wire packet must be dropped.
         {
             auto cm = *ss2022::parse_method("chacha20-ietf-poly1305");
             std::vector<uint8_t> key;
@@ -937,7 +926,7 @@ int main() {
             uint8_t rbuf[512];
             ssize_t rn1 = ::recv(fd, rbuf, sizeof(rbuf), 0);
             assert(rn1 > 0);
-            // Replay exact same packet: server must silently drop it!
+            // Replay exact same packet: server must silently drop it.
             assert(::sendto(fd, wire.data(), wire.size(), 0,
                             reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) ==
                    static_cast<ssize_t>(wire.size()));
@@ -1230,7 +1219,7 @@ int main() {
             assert(std::memcmp(rx2.data(), ping2, got2) == 0);
         }
 
-        // Dynamic user removal revokes future handshakes immediately via atomic snapshot epoch.
+        // A connection opened after removal must see the updated account snapshot.
         assert(exit_tcp.remove_user("hop@exit"));
         assert(!exit_tcp.remove_user("hop@exit"));
         {
@@ -1238,16 +1227,7 @@ int main() {
                                                 "2022-blake3-chacha20-poly1305", kKey32A_B64,
                                                 nullptr});
             auto s = revoked(Destination{"127.0.0.1", tcp_echo, Transport::Tcp});
-            const uint8_t b = 0x41;
-            (void)s->write(&b, 1);
-            bool failed = false;
-            try {
-                uint8_t out_b = 0;
-                if (s->read(&out_b, 1) == 0) failed = true;
-            } catch (const OpenError&) {
-                failed = true;
-            }
-            assert(failed);
+            assert_tcp_rejected(*s, 0x41);
         }
     }
 
@@ -1317,7 +1297,7 @@ int main() {
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
 
-        // Step 6a: Legitimate client sends packet_id=100 -> establishes session & adopted UdpFlow.
+        // Legitimate client sends packet_id=100 -> establishes session & adopted UdpFlow.
         std::vector<uint8_t> pkt100;
         const std::string msg100 = "legit-uplink-100";
         assert(ss2022::seal_udp_client_packet(
@@ -1348,7 +1328,7 @@ int main() {
         assert(std::string(dec1->payload.begin(), dec1->payload.end()) == reply1);
         assert(count_open_fds() > fds_baseline);
 
-        // Step 6b: Spoofed UDP source replays the exact captured `pkt100` bytes!
+        // Spoofed UDP source replays the exact captured `pkt100` bytes.
         // Must neither forward uplink to `origin_fd` NOR hijack `session->peer` away from `legit_fd`.
         assert(::sendto(spoof_fd, pkt100.data(), pkt100.size(), 0,
                         reinterpret_cast<const sockaddr*>(&ss_dst), sizeof(ss_dst)) ==
@@ -1356,7 +1336,7 @@ int main() {
         assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) < 0);
 
         // Origin now pushes a second unsolicited reply without `legit_fd` sending anything else:
-        // `legit_fd` MUST still receive it, and `spoof_fd` MUST receive nothing!
+        // Only the authenticated sender should receive this reply.
         const std::string reply2 = "push-after-spoof-replay";
         assert(::sendto(origin_fd, reply2.data(), reply2.size(), 0,
                         reinterpret_cast<const sockaddr*>(&adopted_flow_addr),
@@ -1368,24 +1348,22 @@ int main() {
         assert(dec2.has_value());
         assert(std::string(dec2->payload.begin(), dec2->payload.end()) == reply2);
 
-        // Step 6c: Evict UDP sessions (30s session cleanup / capacity eviction) while `now_ts`
-        // remains valid in the 60s SIP022 window:
-        // - Adopted `UdpFlow` socket MUST be retired immediately (open FDs return to baseline).
-        // - Replaying `pkt100` OR sending stale `packet_id=10` (< 100 - 64) MUST still be rejected!
-        // - Sending fresh `packet_id=101` on `sid` MUST seamlessly recreate the session and relay.
+        // Evict the session while its timestamp is still valid. The adopted socket
+        // must close, but the replay window must survive. Only the fresh packet
+        // can reopen this session and reach the target.
         sip_udp.evict_udp_sessions_for_test();
         for (int w = 0; w < 100 && count_open_fds() != fds_baseline; ++w) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         assert(count_open_fds() == fds_baseline);
 
-        // Replay `pkt100` after session eviction: rejected!
+        // Replay `pkt100` after session eviction: rejected.
         assert(::sendto(legit_fd, pkt100.data(), pkt100.size(), 0,
                         reinterpret_cast<const sockaddr*>(&ss_dst), sizeof(ss_dst)) ==
                static_cast<ssize_t>(pkt100.size()));
         assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) < 0);
 
-        // Stale `packet_id=10` (< max_id - 64) sealed fresh with valid `now_ts`: rejected!
+        // Stale `packet_id=10` (< max_id - 64) sealed fresh with valid `now_ts`: rejected.
         std::vector<uint8_t> pkt10;
         const std::string msg10 = "stale-id-10";
         assert(ss2022::seal_udp_client_packet(
@@ -1397,7 +1375,7 @@ int main() {
         assert(::recvfrom(origin_fd, obuf, sizeof(obuf), 0, nullptr, nullptr) < 0);
         assert(count_open_fds() == fds_baseline);
 
-        // Fresh `packet_id=101` on the same `sid`: accepted!
+        // Fresh `packet_id=101` on the same `sid`: accepted.
         std::vector<uint8_t> pkt101;
         const std::string msg101 = "fresh-id-101";
         assert(ss2022::seal_udp_client_packet(
@@ -1416,7 +1394,7 @@ int main() {
         }
         assert(count_open_fds() == fds_baseline);
 
-        // Step 6d: Classic UDP session eviction retires adopted `UdpFlow` AND preserves salt filter.
+        // Evicting a classic UDP session retires the adopted socket but retains the salt filter.
         {
             Ss2022Inbound cls_udp("cls-evict-udp", out, st, "aes-128-gcm");
             assert(cls_udp.add_user({"alice@cls", "cls-evict-pw"}));
@@ -1448,7 +1426,7 @@ int main() {
             }
             assert(count_open_fds() == cls_fds_base);
 
-            // Replaying `cwire` after Classic UDP session eviction is STILL rejected!
+            // The original datagram remains a duplicate after eviction.
             assert(::sendto(legit_fd, cwire.data(), cwire.size(), 0,
                             reinterpret_cast<const sockaddr*>(&cdst), sizeof(cdst)) ==
                    static_cast<ssize_t>(cwire.size()));
