@@ -656,6 +656,7 @@ bool aes_ecb_encrypt_block(const uint8_t* key, size_t key_size, const uint8_t in
     AES_KEY aes{};
     if (AES_set_encrypt_key(key, static_cast<unsigned>(key_size * 8), &aes) != 0) return false;
     AES_encrypt(in, out, &aes);
+    OPENSSL_cleanse(&aes, sizeof(aes));
     return true;
 }
 
@@ -665,6 +666,7 @@ bool aes_ecb_decrypt_block(const uint8_t* key, size_t key_size, const uint8_t in
     AES_KEY aes{};
     if (AES_set_decrypt_key(key, static_cast<unsigned>(key_size * 8), &aes) != 0) return false;
     AES_decrypt(in, out, &aes);
+    OPENSSL_cleanse(&aes, sizeof(aes));
     return true;
 }
 
@@ -722,12 +724,25 @@ bool parse_password_keys(const Method& method, const std::string& password,
     }
     if (parts.empty()) return false;
 
+    auto clear_id_keys = [&]() {
+        for (auto& k : identity_keys) {
+            if (!k.empty()) OPENSSL_cleanse(k.data(), k.size());
+        }
+        identity_keys.clear();
+    };
     for (size_t i = 0; i + 1 < parts.size(); ++i) {
         std::vector<uint8_t> ipsk;
-        if (!parse_key_material(parts[i], method.key_size, ipsk)) return false;
+        if (!parse_key_material(parts[i], method.key_size, ipsk)) {
+            clear_id_keys();
+            return false;
+        }
         identity_keys.push_back(std::move(ipsk));
     }
-    return parse_key_material(parts.back(), method.key_size, user_key);
+    if (!parse_key_material(parts.back(), method.key_size, user_key)) {
+        clear_id_keys();
+        return false;
+    }
+    return true;
 }
 
 size_t encode_socks_address_to(std::string_view raw_host, uint16_t port, uint8_t* out) {
@@ -806,7 +821,7 @@ bool decode_socks_address(const uint8_t* data, size_t length, size_t& at,
             const bool v4 = atyp == 0x01;
             const size_t bytes = v4 ? 4 : 16;
             if (length - at < 1 + bytes + 2) return false;
-            // Keep the existing uncompressed IPv6 spelling for routing keys.
+            // Format uncompressed IPv6 groups to match routing key spelling.
             char text[39];  // Eight four-digit hex groups and seven separators.
             char* end = text;
             const uint8_t* ip = data + at + 1;
@@ -1019,7 +1034,7 @@ bool XChaChaCipher::open_to(const uint8_t nonce[24], const uint8_t* ciphertext, 
 }
 
 std::optional<HeaderStart> parse_header_start(const uint8_t* data, size_t length) {
-    if (data == nullptr || length < 1 + 8 + 2) return std::nullopt;
+    if (data == nullptr || length != 1 + 8 + 2) return std::nullopt;
     HeaderStart header;
     header.type = data[0];
     if (header.type != 0) return std::nullopt;
@@ -1186,7 +1201,8 @@ size_t seal_udp_server_packet_inplace(const Method& method, const uint8_t* user_
                                       bool payload_in_place, uint8_t* slab,
                                       size_t slab_cap) noexcept {
     if (user_key == nullptr || user_key_len != method.key_size || socks_addr == nullptr ||
-        socks_addr_len == 0 || slab == nullptr) {
+        socks_addr_len == 0 || slab == nullptr || payload_len > 65'535 ||
+        (payload_len > 0 && !payload_in_place && payload == nullptr)) {
         return 0;
     }
 
@@ -1271,7 +1287,8 @@ size_t seal_classic_udp_packet_inplace(const Method& method, const uint8_t* key,
                                        bool payload_in_place, uint8_t* slab,
                                        size_t slab_cap) noexcept {
     if (!method.is_classic() || key == nullptr || key_len != method.key_size ||
-        socks_addr == nullptr || socks_addr_len == 0 || slab == nullptr) {
+        socks_addr == nullptr || socks_addr_len == 0 || slab == nullptr || payload_len > 65'535 ||
+        (payload_len > 0 && !payload_in_place && payload == nullptr)) {
         return 0;
     }
     const size_t salt_size = method.salt_size;
@@ -1305,7 +1322,10 @@ bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t
                                  uint64_t timestamp, std::string_view host, uint16_t port,
                                  const uint8_t* payload, size_t payload_len,
                                  std::vector<uint8_t>& out) {
-    if (user_key.size() != method.key_size || port == 0) return false;
+    if (user_key.size() != method.key_size || port == 0 || payload_len > 65'535 ||
+        (payload_len > 0 && payload == nullptr)) {
+        return false;
+    }
 
     uint8_t addr_buf[MAX_ENCODED_SOCKS_ADDR_LEN];
     size_t addr_len = encode_socks_address_to(host, port, addr_buf);
@@ -1322,7 +1342,9 @@ bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t
         if (cipher == nullptr || !cipher->valid()) return false;
 
         const size_t plain_len = 8 + 8 + 1 + 8 + 2 + padding_len + addr_len + payload_len;
-        out.resize(sizeof(nonce) + plain_len + 16);
+        const size_t wire_len = sizeof(nonce) + plain_len + 16;
+        if (wire_len > 65'535) return false;
+        out.resize(wire_len);
         std::memcpy(out.data(), nonce, sizeof(nonce));
 
         uint8_t* p = out.data() + sizeof(nonce);
@@ -1359,13 +1381,16 @@ bool seal_udp_client_packet_fast(const Method& method, const std::vector<uint8_t
     write_u64_be(header + 8, packet_id);
 
     const size_t eih_count = method.supports_eih ? identity_keys.size() : 0;
+    if (eih_count > 256) return false;
     for (size_t i = 0; i < eih_count; ++i) {
         if (identity_keys[i].size() != method.key_size) return false;
     }
 
     const size_t prefix_len = 16 + eih_count * 16;
     const size_t body_len = 1 + 8 + 2 + padding_len + addr_len + payload_len;
-    out.resize(prefix_len + body_len + 16);
+    const size_t wire_len = prefix_len + body_len + 16;
+    if (wire_len > 65'535) return false;
+    out.resize(wire_len);
 
     const auto& outer_psk = identity_keys.empty() ? user_key : identity_keys[0];
     if (!udp_header_block<true>(outer_psk, header, out.data())) {
@@ -1529,7 +1554,10 @@ bool seal_udp_server_packet_fast(const Method& method, const std::vector<uint8_t
                                  uint64_t client_session_id, std::string_view host, uint16_t port,
                                  const uint8_t* payload, size_t payload_len,
                                  std::vector<uint8_t>& out) {
-    if (user_key.size() != method.key_size) return false;
+    if (user_key.size() != method.key_size || payload_len > 65'535 ||
+        (payload_len > 0 && payload == nullptr)) {
+        return false;
+    }
 
     uint8_t addr_buf[MAX_ENCODED_SOCKS_ADDR_LEN];
     const size_t addr_len = encode_socks_address_to(host, port, addr_buf);
@@ -1642,7 +1670,10 @@ std::optional<UdpServerPacket> open_udp_server_packet(const Method& method,
 bool seal_classic_udp_packet(const Method& method, const std::vector<uint8_t>& key,
                              std::string_view host, uint16_t port, const uint8_t* payload,
                              size_t payload_len, std::vector<uint8_t>& out) {
-    if (!method.is_classic() || key.size() != method.key_size || port == 0) return false;
+    if (!method.is_classic() || key.size() != method.key_size || port == 0 ||
+        payload_len > 65'535 || (payload_len > 0 && payload == nullptr)) {
+        return false;
+    }
     uint8_t addr_buf[MAX_ENCODED_SOCKS_ADDR_LEN];
     const size_t addr_len = encode_socks_address_to(host, port, addr_buf);
     if (addr_len == 0) return false;

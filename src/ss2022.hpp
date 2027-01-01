@@ -447,8 +447,7 @@ public:
             curr_.clear();
             prev_.clear();
             last_rotate_ = now;
-        } else if ((now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_) ||
-                   curr_.size() >= max_per_gen_) {
+        } else if (now >= last_rotate_ && (now - last_rotate_) >= rotate_interval_) {
             std::swap(prev_, curr_);
             curr_.clear();
             last_rotate_ = now;
@@ -459,8 +458,13 @@ public:
         hash_keyed_salt_128(seed_.data(), data, len, h0, fp);
         const uint8_t htag = FlatSaltTable::tag_of(h0);
 
-        if (prev_.contains(h0, htag, fp)) {
+        if (prev_.contains(h0, htag, fp) || curr_.contains(h0, htag, fp)) {
             return false;
+        }
+        if (curr_.size() >= max_per_gen_) {
+            std::swap(prev_, curr_);
+            curr_.clear();
+            last_rotate_ = now;
         }
         return curr_.insert_unique(h0, htag, fp, max_per_gen_);
     }

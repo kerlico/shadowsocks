@@ -2,6 +2,7 @@
 
 #include "kerlico/core/fast_containers.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <sys/socket.h>
@@ -37,7 +38,10 @@ public:
     template <typename Visit>
     bool receive(int fd, Visit&& visit) {
 #if defined(__linux__)
-        const int got = ::recvmmsg(fd, messages_.data(), kBatch, MSG_DONTWAIT, nullptr);
+        int got = 0;
+        do {
+            got = ::recvmmsg(fd, messages_.data(), kBatch, MSG_DONTWAIT, nullptr);
+        } while (got < 0 && errno == EINTR);
         for (int i = 0; i < got; ++i) {
             auto& message = messages_[i];
             const socklen_t length = message.msg_hdr.msg_namelen;
@@ -50,13 +54,18 @@ public:
         }
         return got == kBatch;
 #else
+        sockaddr_storage from{};
         for (int i = 0; i < kBatch; ++i) {
-            sockaddr_storage from{};
             socklen_t length = sizeof(from);
-            const ssize_t n = ::recvfrom(fd, slab_.data(), kMaxDatagram, MSG_DONTWAIT,
-                                         reinterpret_cast<sockaddr*>(&from), &length);
-            if (n <= 0) return false;
-            visit(slab_.data(), static_cast<size_t>(n), from, length);
+            ssize_t n = 0;
+            do {
+                n = ::recvfrom(fd, slab_.data(), kMaxDatagram, MSG_DONTWAIT,
+                               reinterpret_cast<sockaddr*>(&from), &length);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) return false;
+            if (n > 0) {
+                visit(slab_.data(), static_cast<size_t>(n), from, length);
+            }
         }
         return true;
 #endif

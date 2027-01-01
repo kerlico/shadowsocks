@@ -23,6 +23,7 @@ enum PollMask : uint8_t {
     kEvRead = 1u << 0,
     kEvWrite = 1u << 1,
     kEvErr = 1u << 2,
+    kEvHup = 1u << 3,
 };
 
 struct PollReady {
@@ -149,6 +150,7 @@ public:
             if (evs[i].events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) mask |= kEvRead;
             if (evs[i].events & EPOLLOUT) mask |= kEvWrite;
             if (evs[i].events & EPOLLERR) mask |= kEvErr;
+            if (evs[i].events & EPOLLHUP) mask |= kEvHup;
             out[i] = PollReady{static_cast<uintptr_t>(evs[i].data.u64), -1, mask};
         }
         return n;

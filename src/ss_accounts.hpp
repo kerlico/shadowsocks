@@ -3,6 +3,8 @@
 #include "inbound.hpp"
 #include "kerlico/core/fast_containers.hpp"
 
+#include <openssl/mem.h>
+
 #include <cstring>
 
 namespace kerlico {
@@ -20,6 +22,13 @@ struct Ss2022Inbound::AccountSnapshot {
         }
     };
 
+    struct Hash16Equal {
+        bool operator()(const std::array<uint8_t, 16>& a,
+                        const std::array<uint8_t, 16>& b) const noexcept {
+            return CRYPTO_memcmp(a.data(), b.data(), 16) == 0;
+        }
+    };
+
     struct Entry {
         std::vector<uint8_t> key;
         std::string email;
@@ -31,7 +40,7 @@ struct Ss2022Inbound::AccountSnapshot {
     std::array<uint8_t, 16> server_key_hash{};
     std::shared_ptr<const ss2022::XChaChaCipher> server_xchacha;
     std::vector<Entry> entries;
-    FlatHashMap<std::array<uint8_t, 16>, size_t, Hash16Hasher> index_by_hash;
+    FlatHashMap<std::array<uint8_t, 16>, size_t, Hash16Hasher, Hash16Equal> index_by_hash;
 };
 
 }  // namespace kerlico

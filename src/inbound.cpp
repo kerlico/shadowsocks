@@ -1077,8 +1077,8 @@ void Ss2022Inbound::handle_udp_packet(const uint8_t* data, size_t length,
                 rejected = true;
             } else {
                 session = *pfound;
-                state->sessions_curr.insert_or_assign(skey, session);
                 state->sessions_prev.erase(skey);
+                state->sessions_curr.insert_or_assign(skey, session);
                 state->mru[1] = std::move(state->mru[0]);
                 state->mru[0] = {skey, session};
             }

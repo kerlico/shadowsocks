@@ -357,9 +357,7 @@ private:
         void stop() {
             {
                 std::lock_guard<std::mutex> lock(queue_mu_);
-                if (stopping_) {
-                    // Already signaled; fall through to join if needed.
-                } else {
+                if (!stopping_) {
                     stopping_ = true;
                     notify_wake_locked();
                 }
@@ -749,9 +747,10 @@ private:
         void handle_tcp_event(TcpFlow* f, bool is_target, uint8_t revents, int64_t avail_hint,
                               int64_t now_sec, uint64_t now_wall) {
             if (is_target) {
-                if (revents & kEvWrite) {
+                if (revents & (kEvWrite | kEvHup)) {
                     if (!flush_byte_ring(f->target_fd, f->target_tx_ring, f->last_activity_sec,
-                                         now_sec)) {
+                                         now_sec) ||
+                        ((revents & kEvHup) && !f->target_tx_ring.empty())) {
                         retire_tcp(f);
                         return;
                     }
@@ -765,14 +764,20 @@ private:
                     pump_tcp_downlink(f, avail_hint, now_sec, now_wall);
                     if (f->retired) return;
                 }
-                if ((revents & kEvErr) && f->target_tx_ring.empty() && !f->target_eof) {
-                    pump_tcp_downlink(f, avail_hint, now_sec, now_wall);
-                    if (f->retired) return;
+                if (revents & kEvErr) {
+                    if (!(revents & kEvRead) && f->target_tx_ring.empty() && !f->target_eof &&
+                        f->client_tx_ring.size() < kTxHighWater) {
+                        pump_tcp_downlink(f, avail_hint, now_sec, now_wall);
+                        if (f->retired) return;
+                    }
+                    retire_tcp(f);
+                    return;
                 }
             } else {
-                if (revents & kEvWrite) {
+                if (revents & (kEvWrite | kEvHup)) {
                     if (!flush_byte_ring(f->client_fd, f->client_tx_ring, f->last_activity_sec,
-                                         now_sec)) {
+                                         now_sec) ||
+                        ((revents & kEvHup) && !f->client_tx_ring.empty())) {
                         retire_tcp(f);
                         return;
                     }
@@ -782,9 +787,14 @@ private:
                     pump_tcp_uplink(f, /*do_socket_recv=*/true, now_sec);
                     if (f->retired) return;
                 }
-                if ((revents & kEvErr) && !f->client_eof) {
-                    pump_tcp_uplink(f, /*do_socket_recv=*/true, now_sec);
-                    if (f->retired) return;
+                if (revents & kEvErr) {
+                    if (!(revents & kEvRead) && !f->client_eof &&
+                        f->target_tx_ring.size() < kTxHighWater) {
+                        pump_tcp_uplink(f, /*do_socket_recv=*/true, now_sec);
+                        if (f->retired) return;
+                    }
+                    retire_tcp(f);
+                    return;
                 }
             }
             update_tcp_masks(f);
